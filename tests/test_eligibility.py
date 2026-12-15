@@ -12,7 +12,7 @@ from scorer.eligibility import (
     prompt_sha256,
     select_deterministic,
 )
-from scorer.judge_runner import apply_judge, assemble_judge_user_message, judge_enabled
+from scorer.judge_runner import apply_judge, assemble_judge_user_message, judge_enabled, select_verdict
 
 NOW = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
 PROMPT = 'grade the session'
@@ -105,6 +105,7 @@ class JudgeTests(unittest.TestCase):
             'pr_state': 'merged',
             'pr_merged': True,
             'last_observation_at': NOW,
+            'verdicts': [{'name': 'apply_review_verdict', 'input': 'i', 'output': 'o'}],
         }
         calls_n, tokens = apply_judge([session], done, PROMPT, MODEL, NOW, complete, upsert)
         self.assertEqual((calls_n, tokens, order), (1, 15, ['complete', 'upsert']))
@@ -120,7 +121,8 @@ class JudgeTests(unittest.TestCase):
         def upsert(key, answer):
             raise AssertionError('upserted a failed judgement')
 
-        session = {'session_id': 'OWNER/REPO#7', 'pr_state': 'closed', 'pr_merged': False, 'last_observation_at': NOW}
+        session = {'session_id': 'OWNER/REPO#7', 'pr_state': 'closed', 'pr_merged': False, 'last_observation_at': NOW,
+                   'verdicts': [{'name': 'apply_review_verdict', 'input': 'i', 'output': 'o'}]}
         state = {}
         calls_n, tokens = apply_judge([session], state, PROMPT, MODEL, NOW, complete, upsert, max_attempts=5)
         self.assertEqual((calls_n, tokens), (1, 0))
@@ -141,6 +143,8 @@ class JudgeGuardTests(unittest.TestCase):
             'input': 'trace input',
             'output': 'trace output',
             'observations': [{'type': 'TOOL', 'name': 'delegate_reviewer', 'input': 'diff', 'output': 'verdict'}],
+            'verdicts': [{'type': 'TOOL', 'name': 'apply_review_verdict', 'input': 'verdict call', 'output': 'verdict result',
+                          'startTime': '2026-06-01T11:00:00Z'}],
         }
 
     def test_one_failure_does_not_stop_the_next_session(self):
@@ -197,9 +201,52 @@ class JudgeGuardTests(unittest.TestCase):
         self.assertIn('PR title: Fix the widget', text)
         self.assertIn('PR state: merged', text)
         self.assertIn('delegate_reviewer', text)
+        self.assertIn('apply_review_verdict call input:\nverdict call', text)
         self.assertIn('trace output', text)
         self.assertLessEqual(len(text), 80 * 4)
         self.assertIn('[truncated]', text)
+
+    def test_judge_target_is_the_latest_verdict_observation(self):
+        session = self._session('OWNER/REPO#4')
+        session['verdicts'] = [
+            {'name': 'apply_review_verdict', 'input': 'old', 'output': '', 'startTime': '2026-06-01T10:00:00Z'},
+            {'name': 'apply_review_verdict', 'input': 'newest', 'output': '', 'startTime': '2026-06-01T11:00:00Z'},
+            {'name': 'delegate_reviewer', 'input': 'other tool', 'output': '', 'startTime': '2026-06-01T12:00:00Z'},
+        ]
+        self.assertEqual(select_verdict(session)['input'], 'newest')
+        text = assemble_judge_user_message(session)
+        self.assertIn('call input:\nnewest', text)
+        self.assertNotIn('old', text.split('other observations')[0].split('call input:')[1])
+
+    def test_session_without_verdict_is_skipped_and_not_counted(self):
+        no_verdict = self._session('OWNER/REPO#5')
+        no_verdict['verdicts'] = []
+        flagged = self._session('OWNER/REPO#6')
+        flagged['has_verdict'] = False
+        fetched = []
+        seen = []
+
+        def fetch(session):
+            fetched.append(session['session_id'])
+            return {'verdicts': []} if session['session_id'].endswith('#7') else {}
+
+        def complete(session, prompt, model):
+            seen.append(session['session_id'])
+            return {'value': 4, 'comment': 'ok', 'tokens': 1}
+
+        fetched_empty = self._session('OWNER/REPO#7')
+        fetched_empty['verdicts'] = []
+        with_verdict = self._session('OWNER/REPO#8')
+        state = {}
+        upserts = []
+        calls_n, _tokens = apply_judge(
+            [no_verdict, flagged, fetched_empty, with_verdict], state, PROMPT, MODEL, NOW, complete,
+            lambda key, answer: upserts.append(key[0]), fetch=fetch, max_calls=1)
+        self.assertEqual(seen, ['OWNER/REPO#8'])
+        self.assertEqual(calls_n, 1)
+        self.assertEqual(upserts, ['OWNER/REPO#8'])
+        self.assertEqual(list(state), [judge_key('OWNER/REPO#8', prompt_sha256(PROMPT), MODEL)])
+        self.assertNotIn('OWNER/REPO#6', fetched)
 
     def test_judge_disabled_by_default(self):
         old = os.environ.pop('JUDGE_ENABLED', None)

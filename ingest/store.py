@@ -127,20 +127,27 @@ def last_run_at(conn):
 
 
 def load_run_sessions(conn):
-    """Session rows the judge uses. pr_state 'merged' means the PR merged."""
+    """Session rows the judge uses. pr_state 'merged' means the PR merged.
+
+    has_verdict is false when the session never called apply_review_verdict, so the
+    judge can skip it without a Langfuse fetch.
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT r.session_id, r.pr_state, r.ended_at, r.issue_title,
                    (SELECT p.title FROM prs p
                      WHERE p.repo = r.repo AND p.pr_number = r.pr_number
-                     LIMIT 1)
+                     LIMIT 1),
+                   EXISTS (SELECT 1 FROM tool_usage t
+                            WHERE t.session_id = r.session_id
+                              AND t.tool = 'apply_review_verdict' AND t.calls > 0)
             FROM runs r
             """
         )
         rows = cur.fetchall()
     out = []
-    for session_id, pr_state, ended_at, issue_title, pr_title in rows:
+    for session_id, pr_state, ended_at, issue_title, pr_title, has_verdict in rows:
         state = pr_state or ''
         out.append({
             'session_id': session_id,
@@ -148,6 +155,7 @@ def load_run_sessions(conn):
             'pr_merged': state.lower() == 'merged',
             'last_observation_at': ended_at,
             'pr_title': pr_title or issue_title or '',
+            'has_verdict': bool(has_verdict),
         })
     return out
 
