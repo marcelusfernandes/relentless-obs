@@ -20,7 +20,9 @@ def api(method, path, body=None):
 PROVIDER = 'openrouter'
 EVALUATOR_NAME = 'reviewer_review_quality'
 RULE_NAME = 'reviewer verdict quality (relentless-cloud dogfood)'
-PROMPT = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reviewer_judge_prompt.txt')).read()
+# The shared prompt has no data slots (judge_runner sends the data as the user message); the Langfuse evaluator needs them.
+PROMPT = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reviewer_judge_prompt.txt')).read() + (
+    '\nVerdict tool call (input):\n<input>\n{{input}}\n</input>\n\nTool result (output):\n<output>\n{{output}}\n</output>\n')
 
 ap = argparse.ArgumentParser(); ap.add_argument('--enable', action='store_true'); ap.add_argument('--sampling', type=float, default=1.0)
 ap.add_argument('--model', default=os.environ.get('JUDGE_MODEL', '')); a = ap.parse_args()
@@ -53,7 +55,7 @@ ev = d; eid = ev['id']; print('evaluator id', eid, 'variables', ev.get('variable
 mapping = [{'variable': 'input', 'source': 'input'}, {'variable': 'output', 'source': 'output'}]
 rule = {'name': RULE_NAME, 'enabled': a.enable, 'sampling': a.sampling,
         'filter': [{'type': 'stringOptions', 'column': 'type', 'operator': 'any of', 'value': ['TOOL']},
-                   {'type': 'stringOptions', 'column': 'name', 'operator': 'any of', 'value': ['delegate_reviewer']}],
+                   {'type': 'stringOptions', 'column': 'name', 'operator': 'any of', 'value': ['apply_review_verdict']}],
         'evaluatorAssignments': [{'evaluatorId': eid, 'variableMapping': mapping}]}
 st, d = api('GET', '/api/public/v2/evaluation-rules?limit=100')
 ex = next((r for r in d.get('data', []) if r['name'] == RULE_NAME), None) if st == 200 else None

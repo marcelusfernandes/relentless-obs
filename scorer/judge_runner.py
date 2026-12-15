@@ -1,8 +1,12 @@
 """LLM judge for closed sessions only.
 
+Target: the `apply_review_verdict` tool observation (matched by name), graded in
+context of the PR title/state and the trace. A session with no such observation is
+skipped: no call, no score, and it does not count against the cap.
+
 Call contract:
   apply_judge(...) calls `complete` only for sessions that are judge-eligible,
-  under the per-cycle cap, and not waiting on backoff or already applied/gave_up.
+  have an `apply_review_verdict` observation, are under the per-cycle cap, and not waiting on backoff or already applied/gave_up.
   `upsert` runs only after `complete` returns. A failure is caught per session:
   attempts and next_retry_at are recorded, and the next session still runs.
 
@@ -36,6 +40,15 @@ except ImportError:
 
 JUDGE_NS = uuid.UUID('b8c1d2e3-4f50-4a6b-9c7d-0e1f2a3b4c5d')
 SCORE_NAME = 'reviewer_review_quality'
+VERDICT_TOOL = 'apply_review_verdict'
+
+
+def select_verdict(session):
+    """The latest `apply_review_verdict` observation of the session, or None."""
+    found = [obs for obs in session.get('verdicts') or [] if isinstance(obs, dict) and obs.get('name') == VERDICT_TOOL]
+    if not found:
+        return None
+    return sorted(found, key=lambda obs: obs.get('startTime') or '')[-1]
 
 
 def judge_score_id(key):
@@ -80,9 +93,9 @@ def _clip(text, limit):
 
 
 def assemble_judge_user_message(session, token_budget=None):
-    """Trace input/output, key observations, and PR title/state, clipped to a token budget.
+    """The verdict tool call, trace input/output, key observations, and PR title/state, clipped to a token budget.
 
-    The budget is approximate (4 characters per token). Header, input, output,
+    The budget is approximate (4 characters per token). Header, verdict call, input, output,
     and observations each get a share so a long trace cannot crowd out the rest.
     This is the same kind of material the Langfuse evaluator grades.
     """
@@ -99,10 +112,13 @@ def assemble_judge_user_message(session, token_budget=None):
         lines.append('%s %s\n%s\n%s' % (
             obs.get('type') or '', obs.get('name') or '',
             obs.get('input') or '', obs.get('output') or ''))
+    verdict = select_verdict(session) or {}
     blocks = (
+        (VERDICT_TOOL + ' call input:\n', verdict.get('input') or ''),
+        (VERDICT_TOOL + ' call output:\n', verdict.get('output') or ''),
         ('input:\n', session.get('input') or ''),
         ('output:\n', session.get('output') or ''),
-        ('observations:\n', '\n'.join(lines)),
+        ('other observations:\n', '\n'.join(lines)),
     )
     rest = budget - len(header)
     share = rest // len(blocks) if rest > 0 else 0
@@ -144,11 +160,15 @@ def apply_judge(sessions, state, prompt, model_id, now, complete, upsert, idle_s
         nxt = info.get('next_retry_at')
         if nxt is not None and nxt > now:
             continue
+        if session.get('has_verdict') is False:
+            continue
         try:
             if fetch is not None:
                 extra = fetch(session) or {}
                 session = dict(session)
                 session.update(extra)
+            if select_verdict(session) is None:
+                continue
             calls += 1
             answer = complete(session, prompt, model_id)
         except Exception as exc:
@@ -272,25 +292,30 @@ def _lf_get(path):
 
 
 def fetch_langfuse_material(session_id):
-    """Trace input/output and a short observation list for one session."""
+    """Trace input/output, all verdict observations, and a short list of other observations."""
     listing = _lf_get('/api/public/traces?' + urllib.parse.urlencode({'sessionId': session_id, 'limit': 20}))
-    inputs, outputs, observations = [], [], []
+    inputs, outputs, observations, verdicts = [], [], [], []
     for trace in (listing.get('data') or [])[:5]:
         tid = trace.get('id')
         full = _lf_get('/api/public/traces/' + urllib.parse.quote(tid)) if tid else trace
         inputs.append(_as_text(full.get('input')))
         outputs.append(_as_text(full.get('output')))
-        for obs in (full.get('observations') or [])[:8]:
-            observations.append({
+        others = []
+        for obs in full.get('observations') or []:
+            item = {
                 'name': obs.get('name') or '',
                 'type': obs.get('type') or '',
                 'input': _as_text(obs.get('input')),
                 'output': _as_text(obs.get('output')),
-            })
+                'startTime': obs.get('startTime') or '',
+            }
+            (verdicts if item['name'] == VERDICT_TOOL else others).append(item)
+        observations.extend(others[:8])
     return {
         'input': '\n\n'.join(part for part in inputs if part),
         'output': '\n\n'.join(part for part in outputs if part),
         'observations': observations,
+        'verdicts': verdicts,
     }
 
 
