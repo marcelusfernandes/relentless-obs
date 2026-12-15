@@ -3,7 +3,7 @@
 # swap /opt/obs/current, and restart only the hook and worker.
 # The one-time bootstrap (no /opt/obs/.bootstrapped) dumps Postgres first, then
 # starts the stack. It never runs `docker compose down` and never deletes volumes.
-set -euo pipefail
+set -eEuo pipefail
 
 ROOT=${OBS_ROOT:-/opt/obs}
 if [ -f "${OBS_CONFIG:-$ROOT/config.env}" ]; then
@@ -101,7 +101,7 @@ refresh_host() {
 }
 
 copy_compose_files() {
-  local src="$ROOT/current/ingest/infra"
+  local src="${1:-$ROOT/current/ingest/infra}"
   local new_caddy="" old_caddy=""
   install -d "$ROOT/compose"
   new_caddy=$(sha256sum "$src/Caddyfile" | awk '{print $1}')
@@ -120,10 +120,14 @@ copy_compose_files() {
 }
 
 write_compose_dotenv() {
-  local host
+  local host secrets_src
   umask 077
   : > "$ROOT/compose/.env"
-  grep -E '^(PG_USER|PG_PASSWORD|PG_DB)=' "$ROOT/secrets.env" >> "$ROOT/compose/.env"
+  secrets_src="$ROOT/secrets.hook.env"
+  if [ ! -f "$secrets_src" ]; then
+    secrets_src="$ROOT/secrets.env"
+  fi
+  grep -E '^(PG_USER|PG_PASSWORD|PG_DB)=' "$secrets_src" >> "$ROOT/compose/.env"
   host=$(grep '^HOST=' "$ROOT/config.env" | tail -n 1 | cut -d= -f2- || true)
   if [ -z "$host" ]; then
     log "HOST is not set in config.env; refusing to start caddy"
@@ -166,7 +170,7 @@ row_counts() {
 }
 
 sync_units() {
-  local src="$ROOT/current/ingest/infra"
+  local src="${1:-$ROOT/current/ingest/infra}"
   install -d "$ROOT/bin"
   cp "$src/deploy-pull.sh" "$ROOT/bin/deploy-pull.sh"
   cp "$src/render-env.sh" "$ROOT/bin/render-env.sh"
@@ -217,24 +221,76 @@ apply_release() {
   fi
 }
 
+assert_safe_tar() {
+  local tarfile="$1" entry
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    entry="${entry%$'\r'}"
+    entry="${entry%/}"
+    case "$entry" in
+      ''|'.'|'./') continue ;;
+    esac
+    case "$entry" in
+      /*|..|../*|*/..|*/../*)
+        log "refusing unsafe archive path"
+        return 1
+        ;;
+    esac
+  done < <(tar -tzf "$tarfile")
+}
+
+note_history() {
+  local sha="$1"
+  touch "$ROOT/release-history"
+  grep -vx "$sha" "$ROOT/release-history" > "$ROOT/release-history.next" || true
+  printf '%s\n' "$sha" >> "$ROOT/release-history.next"
+  tail -n 3 "$ROOT/release-history.next" > "$ROOT/release-history"
+  rm -f "$ROOT/release-history.next"
+}
+
+# Keep the three most recently applied trees and tarballs. Anything else is removed.
 prune_old() {
-  local sha="$1" prev="" d base
-  if [ -f "$ROOT/previous-sha" ]; then
-    prev=$(cat "$ROOT/previous-sha")
-  fi
+  local base
+  [ -f "$ROOT/release-history" ] || return 0
   for d in "$ROOT"/releases/*/; do
     [ -d "$d" ] || continue
     base=$(basename "$d")
-    if [ "$base" != "$sha" ] && [ "$base" != "$prev" ]; then
+    if ! grep -qx "$base" "$ROOT/release-history"; then
       rm -rf "$d"
+    fi
+  done
+  for tarfile in "$ROOT"/releases/*.tar.gz; do
+    [ -f "$tarfile" ] || continue
+    base=$(basename "$tarfile" .tar.gz)
+    if ! grep -qx "$base" "$ROOT/release-history"; then
+      rm -f "$tarfile"
     fi
   done
 }
 
+rollback_swap() {
+  local rc=$?
+  trap - ERR
+  if [ "${SWAPPED:-}" = 1 ]; then
+    if [ -n "${OLD_TARGET:-}" ]; then
+      ln -sfn "$OLD_TARGET" "$ROOT/current.next"
+      mv -Tf "$ROOT/current.next" "$ROOT/current"
+    else
+      rm -f "$ROOT/current"
+    fi
+    log "apply failed; current symlink restored"
+  fi
+  exit "$rc"
+}
+
 main() {
   install -d "$ROOT/releases" "$ROOT/compose" "$ROOT/bin"
+  exec 9>"$ROOT/deploy.lock"
+  if ! flock -n 9; then
+    log "another deploy is in progress; skipping"
+    exit 0
+  fi
   refresh_host
-  local tmp sha digest current tar dest
+  local tmp sha digest applied tar dest
   tmp=$(mktemp)
   aws s3 cp "s3://${BUCKET}/${PREFIX}/current" "$tmp" --region "$REGION"
   {
@@ -242,9 +298,12 @@ main() {
     read -r digest
   } < <(parse_pointer "$tmp")
   rm -f "$tmp"
-  current=$(current_sha || true)
-  if [ "$current" = "$sha" ]; then
-    log "already at ${sha}; nothing to do"
+  applied=""
+  if [ -f "$ROOT/applied-sha" ]; then
+    applied=$(tr -d '[:space:]' < "$ROOT/applied-sha")
+  fi
+  if [ "$applied" = "$sha" ]; then
+    log "already applied ${sha}; nothing to do"
     exit 0
   fi
   tar="$ROOT/releases/${sha}.tar.gz"
@@ -253,21 +312,32 @@ main() {
     rm -f "$tar"
     exit 1
   fi
+  if ! assert_safe_tar "$tar"; then
+    rm -f "$tar"
+    exit 1
+  fi
   dest="$ROOT/releases/${sha}"
   rm -rf "$dest"
   mkdir -p "$dest"
-  tar -xzf "$tar" -C "$dest"
-  if [ -n "${current}" ]; then
-    printf '%s\n' "$current" > "$ROOT/previous-sha"
+  tar --no-same-owner -xzf "$tar" -C "$dest"
+  sync_units "$dest/ingest/infra"
+  OLD_TARGET=""
+  if [ -L "$ROOT/current" ]; then
+    OLD_TARGET=$(readlink "$ROOT/current")
   fi
+  SWAPPED=0
+  trap rollback_swap ERR
   swap_current "$sha"
-  sync_units
+  SWAPPED=1
   if [ ! -f "$ROOT/.bootstrapped" ]; then
     apply_bootstrap
   else
     apply_release
   fi
-  prune_old "$sha"
+  trap - ERR
+  note_history "$sha"
+  prune_old
+  printf '%s\n' "$sha" > "$ROOT/applied-sha"
   log "deployed ${sha}"
 }
 

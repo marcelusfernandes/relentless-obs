@@ -19,7 +19,7 @@ services:
       interval: 5s
       retries: 20
   metabase:
-    image: metabase/metabase:latest
+    image: metabase/metabase:v0.58.46@sha256:53796502778282ae10d7e1267a0b1cf8b1e13467754480bcaaacfb0620b01dee
     restart: unless-stopped
     depends_on:
       postgres:
@@ -34,7 +34,7 @@ services:
       MB_DB_HOST: postgres
       MB_SITE_URL: https://${HOST}
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
     restart: unless-stopped
     ports: ["80:80", "443:443"]
     environment:
@@ -50,7 +50,7 @@ services:
     image: obs-runtime:local
     restart: unless-stopped
     env_file:
-      - ../secrets.env
+      - ../secrets.hook.env
     environment:
       PG_HOST: postgres
       HOOK_BIND: 0.0.0.0
@@ -70,7 +70,7 @@ services:
     image: obs-runtime:local
     restart: unless-stopped
     env_file:
-      - ../secrets.env
+      - ../secrets.worker.env
     environment:
       PG_HOST: postgres
       INGEST_STATE_DIR: /var/lib/obs/ingest

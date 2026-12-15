@@ -94,6 +94,9 @@ class DeployTests(unittest.TestCase):
             if [ "${1:-}" = "ps" ]; then
               exit 0
             fi
+            if [ -n "${DOCKER_FAIL_SUBSTR:-}" ] && [[ "$*" == *"$DOCKER_FAIL_SUBSTR"* ]]; then
+              exit 1
+            fi
             exit 0
             '''))
         script.chmod(0o755)
@@ -168,15 +171,23 @@ class DeployTests(unittest.TestCase):
         self.assertIn('up -d --no-deps --force-recreate hook worker', docker)
         self.assertNotIn(' down', ' ' + docker)
         self.assertNotIn('--volumes', docker)
-        secret = (root / 'secrets.env').read_text()
-        self.assertIn('GH_TOKEN=readonly-token-placeholder', secret)
-        self.assertIn('GITHUB_WEBHOOK_SECRET=webhook-secret-placeholder', secret)
+        hook_env = (root / 'secrets.hook.env').read_text()
+        worker_env = (root / 'secrets.worker.env').read_text()
+        self.assertIn('GITHUB_WEBHOOK_SECRET=webhook-secret-placeholder', hook_env)
+        self.assertNotIn('GH_TOKEN', hook_env)
+        self.assertNotIn('LANGFUSE', hook_env)
+        self.assertIn('GH_TOKEN=readonly-token-placeholder', worker_env)
+        self.assertIn('LANGFUSE_SECRET_KEY=secret-key-placeholder', worker_env)
+        self.assertNotIn('GITHUB_WEBHOOK_SECRET', worker_env)
+        self.assertIn('JUDGE_ENABLED=false', worker_env)
         self.assertNotIn('readonly-token-placeholder', first.stdout + first.stderr)
-        self.assertEqual(stat.S_IMODE((root / 'secrets.env').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((root / 'secrets.hook.env').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((root / 'secrets.worker.env').stat().st_mode), 0o600)
         lines_after_first = len(self.docker_log.read_text().splitlines())
         again = self._run(root)
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertIn('already at', again.stderr)
+        self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_A)
+        self.assertIn('already applied', again.stderr)
         self.assertEqual(len(self.docker_log.read_text().splitlines()), lines_after_first)
         self._point(SHA_B)
         second = self._run(root)
@@ -202,6 +213,78 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn('--volumes', docker)
         self.assertTrue((root / '.bootstrapped').is_file())
         self.assertIn('skip pre-bootstrap dump', result.stderr)
+        self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_A)
+
+    def test_failed_apply_does_not_stick(self):
+        root = self.tmp / 'root-fail'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        self._point(SHA_A)
+        env = self._env(root)
+        env['DOCKER_FAIL_SUBSTR'] = ' up -d'
+        failed = subprocess.run(
+            ['bash', str(INFRA / 'deploy-pull.sh')],
+            env=env, text=True, capture_output=True, check=False)
+        self.assertNotEqual(failed.returncode, 0, failed.stderr)
+        self.assertFalse((root / 'applied-sha').exists())
+        self.assertFalse((root / 'current').exists())
+        retry = self._run(root)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_A)
+        self.assertNotIn('already applied', retry.stderr)
+
+    def test_second_deploy_exits_while_lock_is_held(self):
+        root = self.tmp / 'root-lock'
+        self._config(root)
+        root.mkdir(parents=True, exist_ok=True)
+        lock = root / 'deploy.lock'
+        lock.touch()
+        holder = subprocess.Popen(['flock', str(lock), 'sleep', '30'])
+        self.addCleanup(holder.kill)
+        for _ in range(50):
+            probe = subprocess.run(['flock', '-n', str(lock), 'true'], check=False)
+            if probe.returncode != 0:
+                break
+        held = self._run(root)
+        self.assertEqual(held.returncode, 0, held.stderr)
+        self.assertIn('another deploy is in progress', held.stderr)
+        self.assertFalse(self.aws_log.exists())
+        holder.terminate()
+
+    def test_unsafe_tar_is_refused(self):
+        import io
+        import tarfile
+        bad = self.tmp / 'bad.tar.gz'
+        with tarfile.open(bad, 'w:gz') as archive:
+            info = tarfile.TarInfo('../outside')
+            payload = b'nope'
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        self.tarball = bad
+        self.digest = subprocess.check_output(['sha256sum', str(bad)], text=True).split()[0]
+        root = self.tmp / 'root-tar'
+        self._config(root)
+        self._point(SHA_A)
+        result = self._run(root)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('unsafe archive path', result.stderr)
+        self.assertFalse((root / 'applied-sha').exists())
+        self.assertFalse((root / 'current').exists())
+
+    def test_keeps_only_three_releases(self):
+        root = self.tmp / 'root-keep'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        shas = [c * 40 for c in ('a', 'b', 'c', 'd')]
+        for sha in shas:
+            self._point(sha)
+            result = self._run(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for sha in shas[1:]:
+            self.assertTrue((root / 'releases' / sha).is_dir(), sha)
+            self.assertTrue((root / 'releases' / (sha + '.tar.gz')).is_file(), sha)
+        self.assertFalse((root / 'releases' / shas[0]).exists())
+        self.assertFalse((root / 'releases' / (shas[0] + '.tar.gz')).exists())
 
 
 class PolicyTests(unittest.TestCase):

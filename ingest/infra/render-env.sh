@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Fetch the four logical secrets and write /opt/obs/secrets.env (mode 0600).
+# Fetch the four logical secrets and write one env file per service (mode 0600).
+# hook: webhook secret + database. worker: database, read-only GitHub token, Langfuse, judge.
 # Never prints secret values. Names come from /opt/obs/config.env.
 set -euo pipefail
 ROOT=${OBS_ROOT:-/opt/obs}
 CONFIG=${OBS_CONFIG:-$ROOT/config.env}
-OUT=${OBS_SECRETS_FILE:-$ROOT/secrets.env}
+HOOK_OUT=${OBS_HOOK_SECRETS_FILE:-$ROOT/secrets.hook.env}
+WORKER_OUT=${OBS_WORKER_SECRETS_FILE:-$ROOT/secrets.worker.env}
 if [ ! -f "$CONFIG" ]; then
   echo "render-env: missing $CONFIG" >&2
   exit 1
@@ -28,7 +30,7 @@ LF_JSON=$(fetch "$LANGFUSE_SECRET_ID")
 GH_JSON=$(fetch "$GITHUB_TOKEN_SECRET_ID")
 WH_JSON=$(fetch "$GITHUB_WEBHOOK_SECRET_ID")
 umask 077
-export STACK_JSON LF_JSON GH_JSON WH_JSON OUT_PATH="$OUT"
+export STACK_JSON LF_JSON GH_JSON WH_JSON HOOK_OUT WORKER_OUT
 python3 - <<'PY'
 import json, os, sys
 
@@ -66,6 +68,7 @@ vals = [
     ("OPENROUTER_API_KEY", pick(lf, "OPENROUTER_API_KEY") or pick(stack, "OPENROUTER_API_KEY")),
     ("GITHUB_REPO", os.environ.get("GITHUB_REPO", "") or pick(stack, "GITHUB_REPO")),
     ("JUDGE_MODEL", os.environ.get("JUDGE_MODEL", "") or pick(stack, "JUDGE_MODEL")),
+    ("JUDGE_ENABLED", os.environ.get("JUDGE_ENABLED", "false") or "false"),
 ]
 required = (
     "PG_USER", "PG_PASSWORD", "PG_DB", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY",
@@ -78,11 +81,22 @@ if missing:
 for key, val in vals:
     if "\n" in val or "\r" in val:
         sys.exit("render-env: %s must be a single line" % key)
-path = os.environ["OUT_PATH"]
-with open(path, "w") as fh:
-    for key, val in vals:
-        if val:
-            fh.write("%s=%s\n" % (key, val))
-os.chmod(path, 0o600)
-print("render-env: wrote %d keys" % sum(1 for _, val in vals if val))
+hook_names = ("PG_USER", "PG_PASSWORD", "PG_DB", "PG_HOST", "GITHUB_REPO", "GITHUB_WEBHOOK_SECRET")
+worker_names = (
+    "PG_USER", "PG_PASSWORD", "PG_DB", "PG_HOST", "GITHUB_REPO", "GH_TOKEN",
+    "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST",
+    "OPENROUTER_API_KEY", "JUDGE_MODEL", "JUDGE_ENABLED",
+)
+
+def write_file(path, names):
+    with open(path, "w") as fh:
+        for name in names:
+            val = have.get(name) or ""
+            if val:
+                fh.write("%s=%s\n" % (name, val))
+    os.chmod(path, 0o600)
+
+write_file(os.environ["HOOK_OUT"], hook_names)
+write_file(os.environ["WORKER_OUT"], worker_names)
+print("render-env: wrote hook and worker env files")
 PY
