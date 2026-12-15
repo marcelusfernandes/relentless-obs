@@ -62,6 +62,15 @@ class DeployTests(unittest.TestCase):
                 cp "$TARBALL_FILE" "$dest"
                 exit 0
               fi
+              if [[ "$dest" == *"/backups/rowcounts-"* ]]; then
+                if [ "${AWS_ROWCOUNT_FAIL:-}" = 1 ]; then
+                  echo "rowcount upload refused" >&2
+                  exit 1
+                fi
+                mkdir -p "$ROWCOUNT_DIR"
+                cp "$src" "$ROWCOUNT_DIR/$(basename "$dest")"
+                exit 0
+              fi
               echo "unexpected s3 cp $src" >&2
               exit 1
             fi
@@ -92,6 +101,13 @@ class DeployTests(unittest.TestCase):
             #!/bin/bash
             printf '%s\\n' "$*" >> "$DOCKER_LOG"
             if [ "${1:-}" = "ps" ]; then
+              if [ -n "${DOCKER_PS_ID:-}" ]; then
+                printf '%s\n' "$DOCKER_PS_ID"
+              fi
+              exit 0
+            fi
+            if [ "${1:-}" = "exec" ]; then
+              printf '%s\n' "issues 4" "prs 1" "runs 2" "scores 3" "traces 5"
               exit 0
             fi
             if [ -n "${DOCKER_FAIL_SUBSTR:-}" ] && [[ "$*" == *"$DOCKER_FAIL_SUBSTR"* ]]; then
@@ -118,6 +134,8 @@ class DeployTests(unittest.TestCase):
             'TARBALL_FILE': str(self.tarball),
             'AWS_LOG': str(self.aws_log),
             'DOCKER_LOG': str(self.docker_log),
+            'ROWCOUNT_DIR': str(self.tmp / 'rowcounts'),
+            'OBS_BACKUP_DIR': str(self.tmp / 'host-backups'),
         })
         return env
 
@@ -286,6 +304,33 @@ class DeployTests(unittest.TestCase):
         self.assertFalse((root / 'releases' / shas[0]).exists())
         self.assertFalse((root / 'releases' / (shas[0] + '.tar.gz')).exists())
 
+    def test_row_counts_upload_and_failure_does_not_stop_deploy(self):
+        root = self.tmp / 'root-counts'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        self._point(SHA_A)
+        env = self._env(root)
+        env['DOCKER_PS_ID'] = 'container'
+        ok = subprocess.run(
+            ['bash', str(INFRA / 'deploy-pull.sh')],
+            env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        saved = list((self.tmp / 'rowcounts').glob('rowcounts-%s-*.txt' % SHA_A))
+        kinds = sorted(path.name.split('-')[2] for path in saved)
+        self.assertEqual(kinds, ['post', 'pre'])
+        body = saved[0].read_text().splitlines()
+        self.assertEqual(body, ['issues 4', 'prs 1', 'runs 2', 'scores 3', 'traces 5'])
+        self.assertNotIn('pg-password-placeholder', saved[0].read_text())
+        self.assertIn('row counts uploaded backups/rowcounts-%s-pre-' % SHA_A, ok.stderr)
+        env['AWS_ROWCOUNT_FAIL'] = '1'
+        self._point(SHA_B)
+        failed_upload = subprocess.run(
+            ['bash', str(INFRA / 'deploy-pull.sh')],
+            env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(failed_upload.returncode, 0, failed_upload.stderr)
+        self.assertIn('row count upload failed', failed_upload.stderr)
+        self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_B)
+
 
 class PolicyTests(unittest.TestCase):
     def test_instance_role_cannot_publish_a_release(self):
@@ -306,6 +351,7 @@ class PolicyTests(unittest.TestCase):
     def test_sources_do_not_publish_postgres_or_drop_volumes(self):
         compose = (INFRA / 'docker-compose.yml').read_text()
         self.assertNotIn('5432:5432', compose)
+        self.assertIn('metabase/metabase:v0.65.10@sha256:3da2a28f292503bd9f94b9a10f02a903ff670aababdf620b18dcabb613cd0a5b', compose)
         self.assertIn('name: obs', compose)
         self.assertIn('pgdata:', compose)
         runner = (ROOT / 'ingest' / 'run_ingest.sh').read_text()

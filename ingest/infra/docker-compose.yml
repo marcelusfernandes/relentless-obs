@@ -19,7 +19,8 @@ services:
       interval: 5s
       retries: 20
   metabase:
-    image: metabase/metabase:v0.58.46@sha256:53796502778282ae10d7e1267a0b1cf8b1e13467754480bcaaacfb0620b01dee
+    # Do not pin below the Metabase version already running on the host.
+    image: metabase/metabase:v0.65.10@sha256:3da2a28f292503bd9f94b9a10f02a903ff670aababdf620b18dcabb613cd0a5b
     restart: unless-stopped
     depends_on:
       postgres:

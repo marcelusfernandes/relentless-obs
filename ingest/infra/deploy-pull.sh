@@ -160,13 +160,38 @@ pre_bootstrap_dump() {
 }
 
 row_counts() {
-  local label="$1"
+  local label="$1" when stamp out sql key
   if ! postgres_running; then
     log "row counts (${label}): postgres not running"
     return 0
   fi
+  case "$label" in
+    before*|pre*) when=pre ;;
+    after*|post*) when=post ;;
+    *) when=pre ;;
+  esac
+  sql="$ROOT/bin/row-counts.sql"
+  if [ ! -f "$sql" ]; then
+    log "row counts (${label}) skipped; sql missing"
+    return 0
+  fi
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  install -d -m 0700 "${OBS_BACKUP_DIR:-/var/backups/obs}"
+  out="${OBS_BACKUP_DIR:-/var/backups/obs}/rowcounts-${sha}-${when}-${stamp}.txt"
+  if ! docker exec -i obs-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At -F " "' < "$sql" > "$out"; then
+    log "row counts (${label}) skipped"
+    return 0
+  fi
   log "row counts (${label})"
-  bash "$ROOT/bin/row-counts.sh" || log "row counts (${label}) skipped"
+  while IFS= read -r line || [ -n "$line" ]; do
+    log "count ${line}"
+  done < "$out"
+  key="backups/rowcounts-${sha}-${when}-${stamp}.txt"
+  if ! aws s3 cp "$out" "s3://${BUCKET}/${PREFIX}/${key}" --region "$REGION"; then
+    log "row count upload failed for ${key}; deploy continues"
+  else
+    log "row counts uploaded ${key}"
+  fi
 }
 
 sync_units() {
@@ -208,11 +233,13 @@ apply_bootstrap() {
 
 apply_release() {
   local caddy_status
+  row_counts before-apply
   caddy_status=$(copy_compose_files)
   bash "$ROOT/bin/render-env.sh"
   write_compose_dotenv
   compose build hook
   compose up -d --no-deps --force-recreate hook worker
+  row_counts after-apply
   if [ "$caddy_status" = "changed" ]; then
     log "caddy config changed; reloading"
     compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
