@@ -25,7 +25,7 @@ Values are never committed. On the host, `ingest/infra/render-env.sh` reads four
 |---|---|---|
 | `OBS_SECRET_ID` | `PG_USER`, `PG_PASSWORD`, `PG_DB` | Database role for the dashboard. |
 | `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. The value is a secret name, not the keys. |
-| `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single target repo (contents, issues, pull requests, metadata, actions: read). |
+| `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single target repo (read on Actions, Contents, Commit statuses, Issues, Metadata and Pull requests). Fine-grained tokens cannot hold `Checks`, so the ingest and scorer derive CI only from commit statuses and Actions workflow runs of the head SHA and never request check runs; a SHA with neither is stored as `unknown`. |
 | `GITHUB_WEBHOOK_SECRET_ID` | `GITHUB_WEBHOOK_SECRET` | HMAC secret for `X-Hub-Signature-256`. |
 
 `LANGFUSE_SECRET_ID` can name a secret that already exists, including a shared Langfuse secret. `ingest/infra/build-user-data.sh` copies that name from the environment into the host config. If it is unset, the default stays `relentless-obs/langfuse`.
