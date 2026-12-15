@@ -91,7 +91,7 @@ def _handler_class(secret, repo, store):
         def log_message(self, fmt, *args):
             sys.stderr.write('[hook] %s %s\n' % (self.command, self.path.split('?', 1)[0]))
 
-        def _send(self, status, payload):
+        def _send(self, status, payload, close=False):
             body = json.dumps(payload).encode('utf-8') if not isinstance(payload, (bytes, bytearray)) else payload
             if isinstance(payload, (bytes, bytearray)):
                 content_type = 'text/plain'
@@ -100,26 +100,51 @@ def _handler_class(secret, repo, store):
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
+            if close:
+                # An unread request body must never be parsed as the next request on a
+                # reused upstream connection (Caddy keeps connections alive).
+                self.send_header('Connection', 'close')
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
+
+        def _content_length(self):
+            try:
+                return int(self.headers.get('Content-Length') or '0')
+            except ValueError:
+                return None
+
+        def _drain(self, length):
+            """Read and discard up to MAX_BODY bytes of an unwanted request body."""
+            remaining = min(max(length or 0, 0), MAX_BODY)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
+        def _reject(self, status, payload, length):
+            # Drain what the client sent, then close: an unread body must never be
+            # parsed as the next request on a reused upstream connection.
+            self._drain(length)
+            self._send(status, payload, close=True)
 
         def do_GET(self):
             if self.path.split('?', 1)[0] == '/healthz':
                 self._send(200, b'ok')
                 return
-            self._send(404, {'error': 'not found'})
+            self._reject(404, {'error': 'not found'}, self._content_length())
 
         def do_POST(self):
+            length = self._content_length()
+            if length is None or length < 0:
+                self._send(400, {'error': 'bad content length'}, close=True)
+                return
             if self.path.split('?', 1)[0] != '/hooks/github':
-                self._send(404, {'error': 'not found'})
+                self._reject(404, {'error': 'not found'}, length)
                 return
-            try:
-                length = int(self.headers.get('Content-Length') or '0')
-            except ValueError:
-                self._send(400, {'error': 'bad content length'})
-                return
-            if length < 0 or length > MAX_BODY:
-                self._send(413, {'error': 'body too large'})
+            if length > MAX_BODY:
+                self._reject(413, {'error': 'body too large'}, length)
                 return
             raw = self.rfile.read(length) if length else b''
             try:

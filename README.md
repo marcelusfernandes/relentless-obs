@@ -64,6 +64,8 @@ aws s3 cp "dist/obs-${SHA}.tar.gz" "s3://RELEASE_BUCKET/RELEASE_PREFIX/releases/
 aws s3 cp dist/current "s3://RELEASE_BUCKET/RELEASE_PREFIX/current"
 ```
 
+Every redeploy, including a hotfix, uses this same path: the `obs-release` artifact of the successful push run for that main SHA, fetched with `gh run download` and checked with `sha256sum -c` before upload. Never upload a tree packed on the host, a laptop or any other machine. A redeploy needs no stop/start: the timer restarts `hook` and `worker` and reloads Caddy when `Caddyfile` changed.
+
 Rollback is the same download-and-upload for the previous main SHA. Leave the old tarball in `releases/`. The host keeps the last three applied trees.
 
 ### 2. One-time bootstrap (stop/start)
@@ -123,6 +125,7 @@ Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the o
 - **AC-6.** `gitleaks detect` is clean. `.env.example` and the IAM examples are placeholders (`ACCOUNT_ID`, `REGION`, `SUFFIX`, `RELEASE_BUCKET`, `OWNER/REPO`, `PROVIDER/MODEL_ID`).
 - **AC-7.** Disable the external poller (delete its cron). `ingest/run_ingest.sh` no longer authorizes security-group ingress. New `ingest_runs` rows with `reason` `webhook` or `fallback` continue to appear from the on-host worker.
 - **AC-8.** A worker cycle with no newly closed session logs `judge_calls=0 judge_tokens=0` from `scorer/judge_runner.py`. Open sessions are still deterministic-scored when their growth key changes, and that path does not call the model. Unit coverage: `tests/test_eligibility.py`.
+- **AC-10.** Only `POST /hooks/github` reaches the hook. Metabase login (`POST /api/session`) and query POSTs (`/api/dataset`, `/api/card/<id>/query`) succeed through Caddy, a POST to any other path never returns the hook's `{"error": "not found"}`, and a request body never appears in another response. The hook drains an unwanted body (up to its size limit) and closes the connection on every 4xx it sends before reading the body. A signed delivery to `/hooks/github` still returns 202. Unit coverage: `tests/test_caddy_routing.py` (runs `caddy adapt` and real Caddy against stub upstreams) and `tests/test_hook_connection.py`.
 - **AC-9.** A deploy must not lose Postgres data.
   - Before any stop/start, confirm the root volume will not be deleted:
 
