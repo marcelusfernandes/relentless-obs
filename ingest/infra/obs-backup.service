@@ -1,0 +1,8 @@
+[Unit]
+Description=Dump Postgres to the release bucket backups prefix
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/opt/obs/config.env
+ExecStart=/opt/obs/bin/backup-db.sh

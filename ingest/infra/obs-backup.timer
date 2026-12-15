@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Postgres dump
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1d
+Persistent=true
+Unit=obs-backup.service
+
+[Install]
+WantedBy=timers.target

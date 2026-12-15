@@ -1,25 +1,138 @@
 # relentless-obs
 
-Delivery-observability pipeline for the Relentless Cloud dogfood: it pulls agent traces and scores from Langfuse and issues/PRs/CI from GitHub into Postgres, which backs a Metabase dashboard.
+Delivery-observability pipeline for the Relentless Cloud dogfood. It pulls agent traces and scores from Langfuse and issues, pull requests and CI from GitHub into Postgres, which backs a Metabase dashboard.
+
+The ingest runs on the same EC2 host as Postgres, Metabase and Caddy. GitHub deliveries hit `POST /hooks/github`. A single worker coalesces them and also polls every 5 minutes, because Langfuse does not send webhooks for traces or scores and GitHub does not retry a delivery that already returned 2xx. Nothing in this pipeline publishes Postgres.
 
 ## Layout
-- `ingest/ingest.py` – idempotent ingest: Langfuse observations (v2) and scores (v3) plus GitHub via the `gh` CLI, upserted into Postgres. Rows that are no longer produced are deleted in the same transaction.
-- `ingest/run_ingest.sh` – runs the scorer, then the ingest, under a `flock` lock. It opens port 5432 to this machine's egress IP for the duration of the run and revokes it afterwards (to be removed once the pipeline runs on the instance itself). If the scorer fails, nothing is ingested.
-- `ingest/setup_metabase.py <url>` – idempotent Metabase bootstrap (admin, data source, SQL cards, dashboards). `ingest/mbdump.py` dumps card results to JSON.
-- `ingest/infra/` – Docker Compose (Postgres 16, Metabase, Caddy with automatic TLS), the DB init SQL, the instance bootstrap `user-data.sh` and an example least-privilege IAM policy.
-- `scorer/score_dogfood.py` – computes deterministic per-session scores (resolved, turns, CI rounds, tool errors, cost, scope adherence, hygiene, prompt-injection refusal) and writes them to Langfuse with deterministic IDs, so reruns are idempotent. `scorer/setup_reviewer_judge.py` + `reviewer_judge_prompt.txt` create the LLM-as-judge evaluator.
 
-## Required environment
-All config is read from environment variables; see `.env.example` for the full list. Required for a run: `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST`, `GITHUB_REPO`, `PG_HOST`, `PG_USER`, `PG_PASSWORD`, `PG_DB`, plus `AWS_PROFILE`, `AWS_REGION`, `OBS_SG_ID` for `run_ingest.sh`. The `gh` CLI must be authenticated.
+- `ingest/hook.py` – webhook receiver. Checks `X-Hub-Signature-256` over the raw body with `hmac.compare_digest`, then records a `refresh_requests` row and returns 202. It does not ingest inline.
+- `ingest/worker.py` – one loop. `flock` plus a Postgres advisory lock, 30s coalesce, 5min fallback. Runs incremental ingest, then the deterministic scorer, then the judge.
+- `ingest/ingest.py` – idempotent upsert into Postgres. `--incremental` fetches a GitHub delta and Langfuse observations/scores since the stored cursor (with overlap) and merges them into a snapshot on disk. Rows missing only from the delta are kept. `--full` replaces the snapshot, which is how a deleted issue or score is dropped.
+- `ingest/run_ingest.sh` – manual one-shot (`python -m ingest.worker --once`). It does not touch security groups.
+- `scorer/score_dogfood.py` – deterministic scores only (no model tokens). The fingerprint includes `growth_key(session, last observation timestamp, observation count)`, so a live session is recomputed when it grows.
+- `scorer/eligibility.py` – call contract for both paths. `scorer/judge_runner.py` is the only code that can spend judge tokens, and only for a closed session whose `(session_id, sha256 of the judge prompt, JUDGE_MODEL)` key is not already stored. The score is written after the model returns.
+- `scorer/setup_reviewer_judge.py` – one-time Langfuse evaluator setup. Requires `JUDGE_MODEL` or `--model`.
+- `ingest/infra/` – Compose, Caddy, the S3 puller, cloud-init, backup and IAM examples.
 
-## Run
+A session is closed for the judge when its PR is merged or closed, or when no observation has arrived for 10 minutes (`JUDGE_IDLE_SECONDS`). Deterministic scores do not wait for that.
+
+## Secrets
+
+Values are never committed. On the host, `ingest/infra/render-env.sh` reads four Secrets Manager secrets by name (instance role) and writes `/opt/obs/secrets.env` mode `0600`.
+
+| Env name | JSON keys | What it is |
+|---|---|---|
+| `OBS_SECRET_ID` | `PG_USER`, `PG_PASSWORD`, `PG_DB` | Database role for the dashboard. |
+| `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. |
+| `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single dogfood repo (contents, issues, pull requests, metadata, actions: read). |
+| `GITHUB_WEBHOOK_SECRET_ID` | `GITHUB_WEBHOOK_SECRET` | HMAC secret for `X-Hub-Signature-256`. |
+
+`GH_TOKEN` is not the credential that creates the webhook. Create the webhook as a repo admin from a browser or a separate admin token, and store only the HMAC secret in `GITHUB_WEBHOOK_SECRET_ID`. The admin token is not placed on this host. `JUDGE_MODEL` is configuration (`PROVIDER/MODEL_ID`), not a secret; no model id is hardcoded.
+
+See `.env.example` for every variable. Placeholders only.
+
+## Deploy
+
+Releases are git archives of a reviewed `main` SHA. A timer on the host reads `s3://RELEASE_BUCKET/RELEASE_PREFIX/current` every 2 minutes. The object is `{"sha":"<40 hex>","sha256":"<64 hex>"}`. When `sha` changes, the timer downloads `releases/<sha>.tar.gz`, refuses the install if the sha256 does not match, unpacks to `/opt/obs/releases/<sha>`, and atomically points `/opt/obs/current` at it. It restarts only the `hook` and `worker` containers, and reloads Caddy only when `Caddyfile` changed. It keeps the previous unpacked tree so pointing `current` back at the old SHA rolls back. It never runs `docker compose down` and never passes `--volumes`.
+
+The compose project name is `obs` and the database volume is `pgdata` (`obs_pgdata`). Do not rename either.
+
+**Write access to `current` or `releases/*` is code execution on this host.** Only the deploy principal gets `s3:PutObject` there. The instance role gets `s3:GetObject` on the prefix and `s3:PutObject` only on `backups/*` (the `pg_dump` safety net). Example policies, placeholders only:
+
+- `ingest/infra/iam-policy.example.json` – instance role. Replace `REGION`, `ACCOUNT_ID`, `SUFFIX` (the 6 characters AWS appends to a secret ARN), `RELEASE_BUCKET`, `RELEASE_PREFIX`.
+- `ingest/infra/iam-deploy-policy.example.json` – the principal that publishes bundles.
+
+### 1. Publish a bundle
+
+CI (`.github/workflows/ci.yml`) builds `obs-<sha>.tar.gz`, `obs-<sha>.sha256` and `current` as a check on pull requests. It does not upload to S3. From a laptop, on the reviewed SHA:
+
 ```bash
-cp .env.example .env   # fill in real values locally; .env is git-ignored
-pip install -r requirements.txt
-./ingest/run_ingest.sh            # scorer + ingest (SKIP_SCORER=1 to skip the scorer)
-python3 scorer/score_dogfood.py --dry-run
-python3 ingest/setup_metabase.py "$MB_URL"
+bash ingest/infra/pack-release.sh dist
+SHA=$(git rev-parse HEAD)
+aws s3 cp "dist/obs-${SHA}.tar.gz" "s3://RELEASE_BUCKET/RELEASE_PREFIX/releases/${SHA}.tar.gz"
+aws s3 cp "dist/current" "s3://RELEASE_BUCKET/RELEASE_PREFIX/current"
 ```
 
-## Rules
-No secrets, account IDs, ARNs, IPs, emails or personal names in the repo; use env vars and placeholders. CI runs a syntax check, ruff and gitleaks.
+Rollback is the same `aws s3 cp` of a `current` file whose `sha` is the previous release. Leave the old tarball in `releases/`.
+
+### 2. One-time bootstrap (stop/start)
+
+The host has no SSH key and no SSM shell. Cloud-init installs the timer. Do this only after the checks in AC-9.
+
+```bash
+export OBS_RELEASE_BUCKET=RELEASE_BUCKET
+export OBS_RELEASE_PREFIX=obs
+export AWS_REGION=us-east-2
+export GITHUB_REPO=OWNER/REPO
+export JUDGE_MODEL=PROVIDER/MODEL_ID
+bash ingest/infra/build-user-data.sh > /tmp/user-data.mime
+base64 -w0 /tmp/user-data.mime > /tmp/user-data.b64
+aws ec2 stop-instances --instance-ids i-INSTANCE_ID
+aws ec2 wait instance-stopped --instance-ids i-INSTANCE_ID
+aws ec2 modify-instance-attribute --instance-id i-INSTANCE_ID --attribute userData --value file:///tmp/user-data.b64
+aws ec2 start-instances --instance-ids i-INSTANCE_ID
+```
+
+The MIME sets `scripts-user` to `always` and includes a boothook, so a later stop/start runs the same idempotent script. The script installs Docker if needed, writes `/opt/obs/config.env` from the placeholders above, installs `obs-deploy.timer` (2 minutes) and `obs-backup.timer` (daily), and runs the puller once.
+
+Cloud-init caches user-data on the root volume. If this host has already booted, a stop/start may not execute the new document until that cache is cleared, and there is no shell here to clear it. After start, prove the hook is up (AC-1). If `POST /hooks/github` is not 401:
+
+1. Stop the instance. Do not terminate it.
+2. Detach the root volume (do not delete it). Attach it to a helper instance in the same AZ.
+3. Mount it and remove `/var/lib/cloud/instance/sem/config_scripts_user`, `/var/lib/cloud/instances/*/sem/config_scripts_user`, and `/var/lib/cloud/instance/obj.pkl` so the new user-data is read.
+4. Detach, reattach as the root device of the original instance, and start that same instance.
+
+That procedure does not replace the instance and does not replace the volume.
+
+The first pull on a host that does not yet have `/opt/obs/.bootstrapped` runs `pg_dump` and uploads `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/pre-bootstrap-<stamp>.sql.gz` **before** it starts compose. If Postgres is already running and the upload fails, the script exits and does not recreate containers. Later deploys only restart `hook` and `worker`. The daily timer uploads `backups/pg-<stamp>.sql.gz` the same way.
+
+`HOST` is derived from the instance public address (Elastic IP, so it survives stop/start) and is not printed.
+
+### 3. GitHub webhook (not created by this repo)
+
+In the dogfood repo settings, add a webhook:
+
+- Payload URL: `https://<the Metabase hostname>/hooks/github`
+- Content type: `application/json`
+- Secret: the value stored in `GITHUB_WEBHOOK_SECRET_ID`
+- Events: Issues, Pull requests, Issue comments, Labels
+- SSL verification: on
+
+Use an admin session for this step. Do not put that credential in Secrets Manager.
+
+## Proving the acceptance criteria
+
+Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the operators' path; it does not need a host shell). `ingest/infra/row-counts.sh` is the same query via `docker exec` for someone who is already on the box.
+
+- **AC-1.** `curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://<Metabase hostname>/hooks/github"` returns `401`. In Metabase, `SELECT count(*) FROM refresh_requests` is unchanged. Repeat with a wrong `X-Hub-Signature-256`. Unit coverage: `tests/test_hook.py`.
+- **AC-2.** Deliver a real `issues` or `pull_request` event (GitHub's redelivery button is fine). Within 2 minutes the issue or PR row is visible in Metabase. This check is GitHub data only. The worker waits about 30 seconds to coalesce, then upserts. Langfuse freshness is AC-4.
+- **AC-3.** Redeliver the same `X-GitHub-Delivery`: still one `refresh_requests` row (`delivery_id` is unique) and the second response is 202. Send 10 events in a few seconds and count `SELECT count(*) FROM ingest_runs WHERE started_at > now() - interval '10 minutes'`. Expect at most 2 (one run already in progress, plus one coalesced follow-up). Unit coverage: `tests/test_coalesce.py`.
+- **AC-4.** With no new GitHub event, write a Langfuse score. The worker's fallback is 5 minutes, so the `scores` row is in Metabase within 6 minutes.
+- **AC-5.** From outside the VPC, a connection to port 5432 on the instance is refused. `aws ec2 describe-security-groups` shows no ingress on 5432. Compose has no `5432:5432` publish. `aws iam simulate-principal-policy` on the instance role allows `secretsmanager:GetSecretValue` only for the four ARNs in the example policy, allows `s3:PutObject` only on `backups/*`, and denies `s3:PutObject` on `current` and `releases/*`.
+- **AC-6.** `gitleaks detect` is clean. `.env.example` and the IAM examples are placeholders (`ACCOUNT_ID`, `REGION`, `SUFFIX`, `RELEASE_BUCKET`, `OWNER/REPO`, `PROVIDER/MODEL_ID`).
+- **AC-7.** Disable the external poller (delete its cron). `ingest/run_ingest.sh` no longer authorizes security-group ingress. New `ingest_runs` rows with `reason` `webhook` or `fallback` continue to appear from the on-host worker.
+- **AC-8.** A worker cycle with no newly closed session logs `judge_calls=0 judge_tokens=0` from `scorer/judge_runner.py`. Open sessions are still deterministic-scored when their growth key changes, and that path does not call the model. Unit coverage: `tests/test_eligibility.py`.
+- **AC-9.** A deploy must not lose Postgres data.
+  - Before any stop/start, confirm the root volume will not be deleted:
+
+    ```bash
+    aws ec2 describe-instances --instance-ids i-INSTANCE_ID \
+      --query 'Reservations[].Instances[].BlockDeviceMappings[].Ebs.{Device:DeviceName,VolumeId:VolumeId,DeleteOnTermination:DeleteOnTermination}'
+    ```
+
+    `DeleteOnTermination` on the root device must be `false`. Take an EBS snapshot of that volume as well.
+  - Save the Metabase result of `row-counts.sql` (issues, prs, runs, scores, traces).
+  - After the bootstrap start, confirm `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/pre-bootstrap-*.sql.gz` exists (`aws s3 ls s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/`). That object is the `pg_dump` the puller takes before it touches containers. If Postgres was not running yet, the log says the dump was skipped.
+  - Run `row-counts.sql` again. The five counts match the saved result.
+  - Publish a second SHA (or roll the pointer back). The puller restarts only `hook` and `worker`. Run `row-counts.sql` again; the counts still match. `obs_pgdata` is the same volume.
+
+## Local checks
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+HOST=placeholder.example caddy validate --config ingest/infra/Caddyfile --adapter caddyfile
+```
+
+CI runs those, plus `bash -n` on the shell scripts, ruff (syntax errors only) and gitleaks.

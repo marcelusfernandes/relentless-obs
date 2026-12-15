@@ -27,3 +27,4 @@ state/
 *.bak*
 # local infra state
 ingest/infra/*.txt
+dist/

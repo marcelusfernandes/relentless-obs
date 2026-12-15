@@ -1,0 +1,9 @@
+[Unit]
+Description=Pull the obs release pointer and apply it
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/opt/obs/config.env
+ExecStart=/opt/obs/bin/deploy-pull.sh

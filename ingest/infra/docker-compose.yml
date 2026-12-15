@@ -1,3 +1,8 @@
+# Run from /opt/obs/compose (deploy-pull.sh copies this file there).
+# Project name "obs" keeps the existing volume obs_pgdata. Do not rename the
+# project or the pgdata volume. Postgres is not published; hook and worker
+# reach it as hostname "postgres" on this network.
+name: obs
 services:
   postgres:
     image: postgres:16-alpine
@@ -6,13 +11,19 @@ services:
       POSTGRES_USER: ${PG_USER}
       POSTGRES_PASSWORD: ${PG_PASSWORD}
       POSTGRES_DB: ${PG_DB}
-    ports: ["5432:5432"]
-    volumes: ["pgdata:/var/lib/postgresql/data", "./init-metabase-db.sql:/docker-entrypoint-initdb.d/10-metabase.sql:ro"]
-    healthcheck: {test: ["CMD-SHELL","pg_isready -U ${PG_USER} -d ${PG_DB}"], interval: 5s, retries: 20}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-metabase-db.sql:/docker-entrypoint-initdb.d/10-metabase.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 5s
+      retries: 20
   metabase:
     image: metabase/metabase:latest
     restart: unless-stopped
-    depends_on: {postgres: {condition: service_healthy}}
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
       JAVA_OPTS: "-Xmx1024m"
       MB_DB_TYPE: postgres
@@ -25,7 +36,55 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
-    ports: ["80:80","443:443"]
-    command: caddy reverse-proxy --from ${HOST} --to metabase:3000
-    volumes: ["caddy_data:/data"]
-volumes: {pgdata: {}, caddy_data: {}}
+    ports: ["80:80", "443:443"]
+    environment:
+      HOST: ${HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+  hook:
+    build:
+      context: ../current
+      dockerfile: ingest/infra/Dockerfile
+    image: obs-runtime:local
+    restart: unless-stopped
+    env_file:
+      - ../secrets.env
+    environment:
+      PG_HOST: postgres
+      HOOK_BIND: 0.0.0.0
+      HOOK_PORT: "8080"
+    command: ["python3", "-m", "ingest.hook"]
+    volumes:
+      - ../current:/opt/obs/current:ro
+    working_dir: /opt/obs/current
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      retries: 12
+  worker:
+    image: obs-runtime:local
+    restart: unless-stopped
+    env_file:
+      - ../secrets.env
+    environment:
+      PG_HOST: postgres
+      INGEST_STATE_DIR: /var/lib/obs/ingest
+      SCORER_STATE_DIR: /var/lib/obs/scorer
+    command: ["python3", "-m", "ingest.worker"]
+    volumes:
+      - ../current:/opt/obs/current:ro
+      - obsstate:/var/lib/obs
+    working_dir: /opt/obs/current
+    depends_on:
+      postgres:
+        condition: service_healthy
+volumes:
+  pgdata: {}
+  caddy_data: {}
+  caddy_config: {}
+  obsstate: {}

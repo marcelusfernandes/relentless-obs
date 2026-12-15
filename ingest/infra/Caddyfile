@@ -1,0 +1,14 @@
+# Public listener. HOST is the Elastic IP's stable sslip.io name (set at deploy time).
+# Only 80/443 are published. /hooks/github is the only path forwarded to the hook.
+{$HOST} {
+	@github method POST path /hooks/github
+	handle @github {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy hook:8080
+	}
+	handle {
+		reverse_proxy metabase:3000
+	}
+}
