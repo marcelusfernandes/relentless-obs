@@ -41,11 +41,38 @@ except ImportError:
 JUDGE_NS = uuid.UUID('b8c1d2e3-4f50-4a6b-9c7d-0e1f2a3b4c5d')
 SCORE_NAME = 'reviewer_review_quality'
 VERDICT_TOOL = 'apply_review_verdict'
+TRACE_ORDER = 'timestamp.desc'  # Langfuse public API orderBy format: <field>.<asc|desc>
+
+
+_EMPTY_TEXT = ('', 'null', 'none', '{}', '[]', '""')
+
+
+def _blank(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _EMPTY_TEXT
+    if isinstance(value, (dict, list, tuple)):
+        return not value
+    return False
+
+
+def has_content(obs):
+    """False for a span with no input and no output; such spans carry nothing to judge."""
+    if isinstance(obs, str):
+        return not _blank(obs)
+    if not isinstance(obs, dict):
+        return False
+    return not (_blank(obs.get('input')) and _blank(obs.get('output')))
 
 
 def select_verdict(session):
-    """The latest `apply_review_verdict` observation of the session, or None."""
-    found = [obs for obs in session.get('verdicts') or [] if isinstance(obs, dict) and obs.get('name') == VERDICT_TOOL]
+    """The latest non-empty `apply_review_verdict` observation of the session, or None.
+
+    Empty spans (no input and no output) are dropped first, so they are never selected or scored.
+    """
+    found = [obs for obs in session.get('verdicts') or []
+             if isinstance(obs, dict) and obs.get('name') == VERDICT_TOOL and has_content(obs)]
     if not found:
         return None
     return sorted(found, key=lambda obs: obs.get('startTime') or '')[-1]
@@ -95,8 +122,9 @@ def _clip(text, limit):
 def assemble_judge_user_message(session, token_budget=None):
     """The verdict tool call, trace input/output, key observations, and PR title/state, clipped to a token budget.
 
-    The budget is approximate (4 characters per token). Header, verdict call, input, output,
-    and observations each get a share so a long trace cannot crowd out the rest.
+    The budget is approximate (4 characters per token). The verdict call is kept in full
+    with priority; the verdict output, input, output, and observations share what is left,
+    so a long body cannot push the verdict into truncation.
     This is the same kind of material the Langfuse evaluator grades.
     """
     if token_budget is None:
@@ -106,6 +134,8 @@ def assemble_judge_user_message(session, token_budget=None):
     header = _clip(header, budget)
     lines = []
     for obs in session.get('observations') or []:
+        if not has_content(obs):
+            continue
         if isinstance(obs, str):
             lines.append(obs)
             continue
@@ -113,20 +143,53 @@ def assemble_judge_user_message(session, token_budget=None):
             obs.get('type') or '', obs.get('name') or '',
             obs.get('input') or '', obs.get('output') or ''))
     verdict = select_verdict(session) or {}
+    rest = budget - len(header)
+    parts = [header]
+    # The verdict call is kept in full first; it is clipped only if it alone exceeds the budget.
+    label = VERDICT_TOOL + ' call input:\n'
+    section = _section(label, verdict.get('input') or '', rest)
+    parts.append(section)
+    rest -= len(section)
+    # Everything else shares what is left; a block that needs less leaves its share to the next ones.
     blocks = (
-        (VERDICT_TOOL + ' call input:\n', verdict.get('input') or ''),
         (VERDICT_TOOL + ' call output:\n', verdict.get('output') or ''),
         ('input:\n', session.get('input') or ''),
         ('output:\n', session.get('output') or ''),
         ('other observations:\n', '\n'.join(lines)),
     )
-    rest = budget - len(header)
-    share = rest // len(blocks) if rest > 0 else 0
-    parts = [header]
-    for label, body in blocks:
-        room = max(0, share - len(label))
-        parts.append(label[:share] + _clip(body, room))
+    for index, (label, body) in enumerate(blocks):
+        share = max(0, rest) // (len(blocks) - index)
+        section = _section(label, body, share)
+        parts.append(section)
+        rest -= len(section)
     return ''.join(parts)
+
+
+def _section(label, body, room):
+    if room <= 0:
+        return ''
+    return label[:room] + _clip(body, max(0, room - len(label)))
+
+
+def _fail(state, key, info, now, max_attempts, error, on_failure):
+    """Record one failed attempt: retry with backoff, then gave_up after max_attempts."""
+    attempts = int(info.get('attempts') or 0) + 1
+    if attempts >= max_attempts:
+        status = 'gave_up'
+        retry_at = None
+    else:
+        status = 'retry'
+        delay = min(6 * 3600, 60 * (2 ** (attempts - 1)))
+        retry_at = now + datetime.timedelta(seconds=delay)
+    rec = {
+        'status': status,
+        'attempts': attempts,
+        'next_retry_at': retry_at,
+        'error': error[:500],
+    }
+    _remember(state, key, rec)
+    if on_failure is not None:
+        on_failure(key, rec)
 
 
 def apply_judge(sessions, state, prompt, model_id, now, complete, upsert, idle_s=None,
@@ -168,27 +231,15 @@ def apply_judge(sessions, state, prompt, model_id, now, complete, upsert, idle_s
                 session = dict(session)
                 session.update(extra)
             if select_verdict(session) is None:
+                if session.get('has_verdict') is True:
+                    # The run recorded a verdict call but the traces do not show it yet (ingestion lag).
+                    # No call and no score: retry later, then record it as missing and stop.
+                    _fail(state, key, info, now, max_attempts, 'verdict not found in traces', on_failure)
                 continue
             calls += 1
             answer = complete(session, prompt, model_id)
         except Exception as exc:
-            attempts = int(info.get('attempts') or 0) + 1
-            if attempts >= max_attempts:
-                status = 'gave_up'
-                retry_at = None
-            else:
-                status = 'retry'
-                delay = min(6 * 3600, 60 * (2 ** (attempts - 1)))
-                retry_at = now + datetime.timedelta(seconds=delay)
-            rec = {
-                'status': status,
-                'attempts': attempts,
-                'next_retry_at': retry_at,
-                'error': str(exc)[:500],
-            }
-            _remember(state, key, rec)
-            if on_failure is not None:
-                on_failure(key, rec)
+            _fail(state, key, info, now, max_attempts, str(exc), on_failure)
             continue
         upsert(key, answer)
         _remember(state, key, {'status': 'applied', 'attempts': int(info.get('attempts') or 0), 'next_retry_at': None})
@@ -281,6 +332,13 @@ def _as_text(value):
     return json.dumps(value, default=str)
 
 
+def newest_first(traces):
+    """Newest trace first, whatever order the API returned; traces without a timestamp go last."""
+    stamped = [t for t in traces if isinstance(t, dict) and t.get('timestamp')]
+    bare = [t for t in traces if isinstance(t, dict) and not t.get('timestamp')]
+    return sorted(stamped, key=lambda t: str(t['timestamp']), reverse=True) + bare
+
+
 def _lf_get(path):
     host = os.environ.get('LANGFUSE_HOST', 'https://us.cloud.langfuse.com').rstrip('/')
     token = base64.b64encode(
@@ -293,9 +351,10 @@ def _lf_get(path):
 
 def fetch_langfuse_material(session_id):
     """Trace input/output, all verdict observations, and a short list of other observations."""
-    listing = _lf_get('/api/public/traces?' + urllib.parse.urlencode({'sessionId': session_id, 'limit': 20}))
+    listing = _lf_get('/api/public/traces?' + urllib.parse.urlencode(
+        {'sessionId': session_id, 'limit': 20, 'orderBy': TRACE_ORDER}))
     inputs, outputs, observations, verdicts = [], [], [], []
-    for trace in (listing.get('data') or [])[:5]:
+    for trace in newest_first(listing.get('data') or [])[:5]:
         tid = trace.get('id')
         full = _lf_get('/api/public/traces/' + urllib.parse.quote(tid)) if tid else trace
         inputs.append(_as_text(full.get('input')))
@@ -309,6 +368,8 @@ def fetch_langfuse_material(session_id):
                 'output': _as_text(obs.get('output')),
                 'startTime': obs.get('startTime') or '',
             }
+            if not has_content(item):
+                continue
             (verdicts if item['name'] == VERDICT_TOOL else others).append(item)
         observations.extend(others[:8])
     return {
