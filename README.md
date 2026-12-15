@@ -24,9 +24,11 @@ Values are never committed. On the host, `ingest/infra/render-env.sh` reads four
 | Env name | JSON keys | What it is |
 |---|---|---|
 | `OBS_SECRET_ID` | `PG_USER`, `PG_PASSWORD`, `PG_DB` | Database role for the dashboard. |
-| `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. |
+| `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. The value is a secret name, not the keys. |
 | `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single target repo (contents, issues, pull requests, metadata, actions: read). |
 | `GITHUB_WEBHOOK_SECRET_ID` | `GITHUB_WEBHOOK_SECRET` | HMAC secret for `X-Hub-Signature-256`. |
+
+`LANGFUSE_SECRET_ID` can name a secret that already exists, including a shared Langfuse secret. `ingest/infra/build-user-data.sh` copies that name from the environment into the host config. If it is unset, the default stays `relentless-obs/langfuse`.
 
 `GH_TOKEN` is not the credential that creates the webhook. Create the webhook as a repo admin from a browser or a separate admin token, and store only the HMAC secret in `GITHUB_WEBHOOK_SECRET_ID`. The admin token is not placed on this host. `JUDGE_MODEL` is configuration (`PROVIDER/MODEL_ID`), not a secret; no model id is hardcoded.
 
@@ -37,6 +39,8 @@ See `.env.example` for every variable. Placeholders only.
 Releases are git archives of a reviewed `main` SHA. A timer on the host reads `s3://RELEASE_BUCKET/RELEASE_PREFIX/current` every 2 minutes. The object is `{"sha":"<40 hex>","sha256":"<64 hex>"}`. When `sha` changes, the timer downloads `releases/<sha>.tar.gz`, refuses the install if the sha256 does not match, unpacks to `/opt/obs/releases/<sha>`, and atomically points `/opt/obs/current` at it. It restarts only the `hook` and `worker` containers, and reloads Caddy only when `Caddyfile` changed. It keeps the previous unpacked tree so pointing `current` back at the old SHA rolls back. It never runs `docker compose down` and never passes `--volumes`.
 
 The compose project name is `obs` and the database volume is `pgdata` (`obs_pgdata`). Do not rename either.
+
+Metabase is pinned to `v0.65.10`, the version already running on the host. Never pin Metabase below the version currently running there. A newer Metabase migrates its application database, and an older image refuses to start.
 
 **Write access to `current` or `releases/*` is code execution on this host.** Only the deploy principal gets `s3:PutObject` there. The instance role gets `s3:GetObject` on the prefix and does **not** get `s3:PutObject` on `current` or `releases/*`.
 
@@ -109,7 +113,7 @@ Use an admin session for this step. Do not put that credential in Secrets Manage
 
 ## Proving the acceptance criteria
 
-Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the operators' path; it does not need a host shell). `ingest/infra/row-counts.sh` is the same query via `docker exec` for someone who is already on the box.
+Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the operators' path; it does not need a host shell). `ingest/infra/row-counts.sh` is the same query via `docker exec` for someone who is already on the box. Each deploy also writes that result, one `table count` per line, to `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/rowcounts-<sha>-pre-<UTC timestamp>.txt` and `...-post-....txt`. A failed upload is logged and does not stop the deploy.
 
 - **AC-1.** `curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://<Metabase hostname>/hooks/github"` returns `401`. In Metabase, `SELECT count(*) FROM refresh_requests` is unchanged. Repeat with a wrong `X-Hub-Signature-256`. Unit coverage: `tests/test_hook.py`.
 - **AC-2.** Deliver a real `issues` or `pull_request` event (GitHub's redelivery button is fine). Within 2 minutes the issue or PR row is visible in Metabase. This check is GitHub data only. The worker waits about 30 seconds to coalesce, then upserts. Langfuse freshness is AC-4.
