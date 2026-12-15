@@ -25,10 +25,6 @@ jobs:
           bash -n ingest/infra/row-counts.sh
           bash -n ingest/infra/pack-release.sh
           bash -n ingest/infra/build-user-data.sh
-      - name: Unit tests
-        run: |
-          pip install -r requirements.txt
-          python -m unittest discover -s tests -v
       - name: Validate Caddyfile
         run: |
           curl -fsSL -o /tmp/caddy.tgz "https://github.com/caddyserver/caddy/releases/download/v2.11.2/caddy_2.11.2_linux_amd64.tar.gz"
@@ -36,6 +32,12 @@ jobs:
           tar -xzf /tmp/caddy.tgz -C /tmp caddy
           chmod +x /tmp/caddy
           HOST=placeholder.example /tmp/caddy validate --config ingest/infra/Caddyfile --adapter caddyfile
+      - name: Unit tests
+        env:
+          CADDY_BIN: /tmp/caddy
+        run: |
+          pip install -r requirements.txt
+          python -m unittest discover -s tests -v
       - name: Release bundle hashes
         run: bash ingest/infra/pack-release.sh dist
       - name: Ruff (errors only)
