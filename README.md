@@ -1,6 +1,6 @@
 # relentless-obs
 
-Delivery-observability pipeline for the Relentless Cloud dogfood. It pulls agent traces and scores from Langfuse and issues, pull requests and CI from GitHub into Postgres, which backs a Metabase dashboard.
+Delivery-observability pipeline for the target repo. It pulls agent traces and scores from Langfuse and issues, pull requests and CI from GitHub into Postgres, which backs a Metabase dashboard.
 
 The ingest runs on the same EC2 host as Postgres, Metabase and Caddy. GitHub deliveries hit `POST /hooks/github`. A single worker coalesces them and also polls every 5 minutes, because Langfuse does not send webhooks for traces or scores and GitHub does not retry a delivery that already returned 2xx. Nothing in this pipeline publishes Postgres.
 
@@ -10,8 +10,8 @@ The ingest runs on the same EC2 host as Postgres, Metabase and Caddy. GitHub del
 - `ingest/worker.py` – one loop. `flock` plus a Postgres advisory lock, 30s coalesce, 5min fallback. Runs incremental ingest, then the deterministic scorer, then the judge.
 - `ingest/ingest.py` – idempotent upsert into Postgres. `--incremental` fetches a GitHub delta and Langfuse observations/scores since the stored cursor (with overlap) and merges them into a snapshot on disk. Rows missing only from the delta are kept. `--full` replaces the snapshot, which is how a deleted issue or score is dropped.
 - `ingest/run_ingest.sh` – manual one-shot (`python -m ingest.worker --once`). It does not touch security groups.
-- `scorer/score_dogfood.py` – deterministic scores only (no model tokens). The fingerprint includes `growth_key(session, last observation timestamp, observation count)`, so a live session is recomputed when it grows.
-- `scorer/eligibility.py` – call contract for both paths. `scorer/judge_runner.py` is the only code that can spend judge tokens, and only for a closed session whose `(session_id, sha256 of the judge prompt, JUDGE_MODEL)` key is not already stored. The score is written after the model returns.
+- Deterministic scorer (no model tokens). The fingerprint includes `growth_key(session, last observation timestamp, observation count)`, so a live session is recomputed when it grows.
+- `scorer/eligibility.py` – call contract for both paths. `scorer/judge_runner.py` is the only code that can spend judge tokens, and only for a closed session whose `(session_id, sha256 of the judge prompt, JUDGE_MODEL)` key is not already stored. The score is written after the model returns. `JUDGE_ENABLED` defaults to false, so the first deploy does not call the model.
 - `scorer/setup_reviewer_judge.py` – one-time Langfuse evaluator setup. Requires `JUDGE_MODEL` or `--model`.
 - `ingest/infra/` – Compose, Caddy, the S3 puller, cloud-init, backup and IAM examples.
 
@@ -19,13 +19,13 @@ A session is closed for the judge when its PR is merged or closed, or when no ob
 
 ## Secrets
 
-Values are never committed. On the host, `ingest/infra/render-env.sh` reads four Secrets Manager secrets by name (instance role) and writes `/opt/obs/secrets.env` mode `0600`.
+Values are never committed. On the host, `ingest/infra/render-env.sh` reads four Secrets Manager secrets by name (instance role) and writes two mode-`0600` files: `secrets.hook.env` (webhook secret and database) and `secrets.worker.env` (database, read-only GitHub token, Langfuse, and judge settings).
 
 | Env name | JSON keys | What it is |
 |---|---|---|
 | `OBS_SECRET_ID` | `PG_USER`, `PG_PASSWORD`, `PG_DB` | Database role for the dashboard. |
 | `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. |
-| `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single dogfood repo (contents, issues, pull requests, metadata, actions: read). |
+| `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single target repo (contents, issues, pull requests, metadata, actions: read). |
 | `GITHUB_WEBHOOK_SECRET_ID` | `GITHUB_WEBHOOK_SECRET` | HMAC secret for `X-Hub-Signature-256`. |
 
 `GH_TOKEN` is not the credential that creates the webhook. Create the webhook as a repo admin from a browser or a separate admin token, and store only the HMAC secret in `GITHUB_WEBHOOK_SECRET_ID`. The admin token is not placed on this host. `JUDGE_MODEL` is configuration (`PROVIDER/MODEL_ID`), not a secret; no model id is hardcoded.
@@ -38,23 +38,29 @@ Releases are git archives of a reviewed `main` SHA. A timer on the host reads `s
 
 The compose project name is `obs` and the database volume is `pgdata` (`obs_pgdata`). Do not rename either.
 
-**Write access to `current` or `releases/*` is code execution on this host.** Only the deploy principal gets `s3:PutObject` there. The instance role gets `s3:GetObject` on the prefix and `s3:PutObject` only on `backups/*` (the `pg_dump` safety net). Example policies, placeholders only:
+**Write access to `current` or `releases/*` is code execution on this host.** Only the deploy principal gets `s3:PutObject` there. The instance role gets `s3:GetObject` on the prefix and does **not** get `s3:PutObject` on `current` or `releases/*`.
+
+Accepted deviation: the instance role also has `s3:PutObject` on `backups/*` only. That is required so the pre-deploy `pg_dump` for AC-9 can be uploaded. It is not permission to publish a release. Example policies, placeholders only:
 
 - `ingest/infra/iam-policy.example.json` – instance role. Replace `REGION`, `ACCOUNT_ID`, `SUFFIX` (the 6 characters AWS appends to a secret ARN), `RELEASE_BUCKET`, `RELEASE_PREFIX`.
 - `ingest/infra/iam-deploy-policy.example.json` – the principal that publishes bundles.
 
 ### 1. Publish a bundle
 
-CI (`.github/workflows/ci.yml`) builds `obs-<sha>.tar.gz`, `obs-<sha>.sha256` and `current` as a check on pull requests. It does not upload to S3. From a laptop, on the reviewed SHA:
+The bundle an operator uploads is the CI artifact built on push to `main` for that exact SHA (`release-bundle` job, artifact `obs-release`, kept 30 days). Do not pack a tree on a laptop. Pull requests only check that `pack-release.sh` reproduces its own sha256; they do not publish.
 
 ```bash
-bash ingest/infra/pack-release.sh dist
-SHA=$(git rev-parse HEAD)
+SHA=<40 hex of the main commit>
+RUN_ID=$(gh run list --branch main --workflow ci.yml --json databaseId,headSha,conclusion \
+  --jq '.[] | select(.headSha=="'"$SHA"'" and .conclusion=="success") | .databaseId' | head -n 1)
+gh run download "$RUN_ID" -n obs-release -D dist
+(cd dist && sha256sum -c "obs-${SHA}.sha256")
+python3 -c 'import json,sys; d=json.load(open("dist/current")); assert d["sha"]==sys.argv[1] and d["sha256"]' "$SHA"
 aws s3 cp "dist/obs-${SHA}.tar.gz" "s3://RELEASE_BUCKET/RELEASE_PREFIX/releases/${SHA}.tar.gz"
-aws s3 cp "dist/current" "s3://RELEASE_BUCKET/RELEASE_PREFIX/current"
+aws s3 cp dist/current "s3://RELEASE_BUCKET/RELEASE_PREFIX/current"
 ```
 
-Rollback is the same `aws s3 cp` of a `current` file whose `sha` is the previous release. Leave the old tarball in `releases/`.
+Rollback is the same download-and-upload for the previous main SHA. Leave the old tarball in `releases/`. The host keeps the last three applied trees.
 
 ### 2. One-time bootstrap (stop/start)
 
@@ -91,7 +97,7 @@ The first pull on a host that does not yet have `/opt/obs/.bootstrapped` runs `p
 
 ### 3. GitHub webhook (not created by this repo)
 
-In the dogfood repo settings, add a webhook:
+In the target repo settings, add a webhook:
 
 - Payload URL: `https://<the Metabase hostname>/hooks/github`
 - Content type: `application/json`

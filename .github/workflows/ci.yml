@@ -31,22 +31,31 @@ jobs:
           python -m unittest discover -s tests -v
       - name: Validate Caddyfile
         run: |
-          curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=amd64" -o /tmp/caddy
+          curl -fsSL -o /tmp/caddy.tgz "https://github.com/caddyserver/caddy/releases/download/v2.11.2/caddy_2.11.2_linux_amd64.tar.gz"
+          echo "94391dfefe1f278ac8f387ab86162f0e88d87ff97df367f360e51e3cda3df56f  /tmp/caddy.tgz" | sha256sum -c
+          tar -xzf /tmp/caddy.tgz -C /tmp caddy
           chmod +x /tmp/caddy
           HOST=placeholder.example /tmp/caddy validate --config ingest/infra/Caddyfile --adapter caddyfile
       - name: Release bundle hashes
         run: bash ingest/infra/pack-release.sh dist
+      - name: Ruff (errors only)
+        run: pip install ruff && ruff check --select E9,F63,F7,F82 .
+  release-bundle:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pack the reviewed main SHA
+        run: bash ingest/infra/pack-release.sh dist
       - name: Upload release bundle
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: obs-release
+          retention-days: 30
           path: |
             dist/current
             dist/obs-*.tar.gz
             dist/obs-*.sha256
-      - name: Ruff (errors only)
-        run: pip install ruff && ruff check --select E9,F63,F7,F82 .
   gitleaks:
     runs-on: ubuntu-latest
     steps:
