@@ -8,10 +8,12 @@ Usage: python3 ingest.py [--since 2026-10-01] [--repo OWNER/REPO] [--obs-cache o
 import argparse, base64, collections, concurrent.futures as cf, datetime, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 import psycopg2, psycopg2.extras
 try:
+    from ci_signal import ci_for_pr, gh_api
     from delta import gather_sources, load_cache, save_cache
     from schema import apply_extra_schema
     from store import record_cursors
 except ImportError:
+    from ingest.ci_signal import ci_for_pr, gh_api
     from ingest.delta import gather_sources, load_cache, save_cache
     from ingest.schema import apply_extra_schema
     from ingest.store import record_cursors
@@ -115,12 +117,9 @@ def gh_json(*args):
     if p.returncode != 0: raise RuntimeError('gh %s: %s' % (' '.join(args[:3]), p.stderr[:300]))
     return json.loads(p.stdout) if p.stdout.strip() else None
 
-def ci_status(roll):
-    if not roll: return 'none'
-    concl = [(c.get('conclusion') or c.get('state') or '').upper() for c in roll]
-    if any(c in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ERROR', 'ACTION_REQUIRED') for c in concl): return 'failing'
-    if any(c in ('', 'PENDING', 'IN_PROGRESS', 'QUEUED', 'EXPECTED') for c in concl): return 'pending'
-    return 'passing'
+def ci_status(repo, pr, api=gh_api):
+    """passing|failing|pending|unknown from commit statuses and Actions runs of the head SHA. Never reads check runs."""
+    return ci_for_pr(api, repo, pr)['state']
 
 def ci_rounds(repo, branch):
     try:
@@ -194,7 +193,7 @@ def main():
     until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime('%Y-%m-%dT00:00:00Z')
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     issue_fields = 'number,title,state,stateReason,createdAt,closedAt,labels,updatedAt'
-    pr_fields = 'number,title,state,mergedAt,createdAt,updatedAt,headRefName,closingIssuesReferences,statusCheckRollup,additions,deletions,changedFiles,url'
+    pr_fields = 'number,title,state,mergedAt,createdAt,updatedAt,headRefName,closingIssuesReferences,headRefOid,additions,deletions,changedFiles,url'
 
     def fetch_issue_list(day):
         cmd = ['issue', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json', issue_fields]
@@ -229,6 +228,7 @@ def main():
         prs = fetch_pr_list(None)
     with cf.ThreadPoolExecutor(6) as ex:
         rounds = dict(zip([p['number'] for p in prs], ex.map(lambda p: ci_rounds(a.repo, p['headRefName']), prs)))
+        ci = dict(zip([p['number'] for p in prs], ex.map(lambda p: ci_status(a.repo, p), prs)))
     pr_rows, by_issue = [], collections.defaultdict(list)
     for p in prs:
         nums = [c['number'] for c in p.get('closingIssuesReferences') or []]
@@ -236,7 +236,7 @@ def main():
         if m: nums.append(int(m.group(1)))
         issue = nums[0] if nums else None
         for n in set(nums): by_issue[n].append(p)
-        pr_rows.append((a.repo, p['number'], issue, p['title'], p['headRefName'], p['state'].lower(), bool(p['mergedAt']), ci_status(p.get('statusCheckRollup')),
+        pr_rows.append((a.repo, p['number'], issue, p['title'], p['headRefName'], p['state'].lower(), bool(p['mergedAt']), ci[p['number']],
                         rounds.get(p['number']), p.get('additions'), p.get('deletions'), p.get('changedFiles'), ts(p['createdAt']), ts(p['mergedAt']), p['url']))
     issue_rows = [(a.repo, i['number'], i['title'], i['state'].lower(), i.get('stateReason'), ts(i['createdAt']), ts(i['closedAt']),
                    ','.join(l['name'] for l in i.get('labels') or [])) for i in issues]

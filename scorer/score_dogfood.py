@@ -9,7 +9,7 @@ scores via GET /api/public/v3/scores.
 Incremental behaviour (see STATE_DIR):
   * observations are cached (obs_state.json) and only the window [watermark - OBS_OVERLAP_HOURS, now] is re-fetched;
   * each session gets a fingerprint = sha256(SCORER_VERSION, scope prefixes, session observation summary, issue state/updatedAt,
-    PR state/updatedAt/head sha/check rollup, growth_key). growth_key is (session, last observation timestamp,
+    PR state/updatedAt/head sha/CI signal (statuses + Actions runs), growth_key). growth_key is (session, last observation timestamp,
     observation count) from scorer/eligibility.py, so a live session is recomputed instead of keeping a partial score.
     Only sessions whose fingerprint changed (new/altered) are recomputed.
   * The LLM judge is NOT this file. scorer/judge_runner.py scores only closed sessions and is the only path that spends tokens.
@@ -41,6 +41,11 @@ try:
     from eligibility import growth_key
 except ImportError:  # repo root on sys.path (tests, python -m)
     from scorer.eligibility import growth_key
+try:
+    from ingest.ci_signal import ci_for_pr, gh_api
+except ImportError:  # run as a script from scorer/: put the repo root on sys.path
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from ingest.ci_signal import ci_for_pr, gh_api
 
 TURN_CAP = 120
 SESSION_RE = re.compile(r'^(?P<repo>[^/#]+/relentless-cloud-dogfood)#(?P<issue>\d+)$')
@@ -179,7 +184,10 @@ def trace_metrics(obs):
 # ---------- GitHub-derived metrics ----------
 def load_prs(repo):
     prs = gh_json('pr', 'list', '-R', repo, '--state', 'all', '--limit', '500', '--json',
-                  'number,state,mergedAt,createdAt,updatedAt,headRefName,headRefOid,closingIssuesReferences,title,statusCheckRollup')
+                  'number,state,mergedAt,createdAt,updatedAt,headRefName,headRefOid,closingIssuesReferences,title')
+    # CI comes from commit statuses + Actions runs only; the token cannot read check runs (statusCheckRollup / /check-runs)
+    with concurrent.futures.ThreadPoolExecutor(6) as ex:
+        for p, sig in zip(prs, ex.map(lambda p: ci_for_pr(gh_api, repo, p), prs)): p['ciSignal'] = sig
     by_issue = collections.defaultdict(list)
     for p in prs:
         issues = {c['number'] for c in p.get('closingIssuesReferences') or []}
@@ -194,10 +202,9 @@ def primary_pr(prs):
     pool = merged or prs
     return sorted(pool, key=lambda p: p['createdAt'])[-1]
 
-def ci_info(repo, pr):
-    d = gh_json('pr', 'view', str(pr['number']), '-R', repo, '--json', 'statusCheckRollup,headRefOid')
-    roll = d['statusCheckRollup'] or []
-    green = bool(roll) and all((c.get('conclusion') or '').upper() in ('SUCCESS', 'NEUTRAL', 'SKIPPED') for c in roll)
+def ci_info(repo, pr, api=gh_api):
+    sig = pr.get('ciSignal') or ci_for_pr(api, repo, pr)
+    green = sig['state'] == 'passing'  # unknown (no statuses, no workflow runs) is not green
     runs = gh_json('run', 'list', '-R', repo, '--branch', pr['headRefName'], '--event', 'pull_request', '--limit', '200',
                    '--json', 'databaseId,conclusion,headSha,createdAt,attempt,status') or []
     rounds = collections.OrderedDict()
@@ -235,8 +242,9 @@ def load_issues(repo):
 def sid(*parts):
     return str(uuid.uuid5(NS, '|'.join(parts)))
 
-def rollup_sig(roll):
-    return sorted((c.get('name') or c.get('context') or '', c.get('status') or c.get('state') or '', c.get('conclusion') or '', c.get('completedAt') or '') for c in roll or [])
+def ci_sig(pr):
+    s = pr.get('ciSignal') or {}
+    return [s.get('state'), s.get('statuses'), s.get('runs')]
 
 def fingerprint(session, issue_n, obs, issue, prs_for_issue, scope_prefixes):
     """Everything that can change a session's scores: its Langfuse observations, its issue, its PRs (state, head sha, checks)."""
@@ -248,7 +256,7 @@ def fingerprint(session, issue_n, obs, issue, prs_for_issue, scope_prefixes):
                    growth=growth_key(session, last_obs, len(obs)),
                    errors=sum(1 for o in obs if o.get('level') == 'ERROR'),
                    issue=[issue.get(k) for k in ('state', 'stateReason', 'title', 'updatedAt')] + [sorted(l['name'] for l in issue.get('labels') or [])] if issue else None,
-                   prs=sorted([p['number'], p['state'], p['mergedAt'], p.get('updatedAt'), p.get('headRefOid'), p['title'], rollup_sig(p.get('statusCheckRollup'))]
+                   prs=sorted([p['number'], p['state'], p['mergedAt'], p.get('updatedAt'), p.get('headRefOid'), p['title'], ci_sig(p)]
                               for p in prs_for_issue))
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
