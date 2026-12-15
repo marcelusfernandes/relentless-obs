@@ -1,0 +1,29 @@
+# secrets / local state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.dump
+*.sql.gz
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ruff_cache/
+# data and caches (may contain personal data)
+*.csv
+mbdump.json
+obs*.json
+openapi.*
+or_models.json
+audit/
+cc-logs/
+scorer/state/
+state/
+*.bak
+*.bak*
+# local infra state
+ingest/infra/*.txt
