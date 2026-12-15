@@ -1,6 +1,7 @@
 """Deterministic growth keys and the judge call contract."""
 import datetime
 import importlib.util
+import os
 import pathlib
 import unittest
 
@@ -11,7 +12,7 @@ from scorer.eligibility import (
     prompt_sha256,
     select_deterministic,
 )
-from scorer.judge_runner import apply_judge
+from scorer.judge_runner import apply_judge, assemble_judge_user_message, judge_enabled
 
 NOW = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
 PROMPT = 'grade the session'
@@ -120,5 +121,90 @@ class JudgeTests(unittest.TestCase):
             raise AssertionError('upserted a failed judgement')
 
         session = {'session_id': 'OWNER/REPO#7', 'pr_state': 'closed', 'pr_merged': False, 'last_observation_at': NOW}
-        with self.assertRaises(RuntimeError):
-            apply_judge([session], set(), PROMPT, MODEL, NOW, complete, upsert)
+        state = {}
+        calls_n, tokens = apply_judge([session], state, PROMPT, MODEL, NOW, complete, upsert, max_attempts=5)
+        self.assertEqual((calls_n, tokens), (1, 0))
+        info = state[judge_key('OWNER/REPO#7', prompt_sha256(PROMPT), MODEL)]
+        self.assertEqual(info['status'], 'retry')
+        self.assertEqual(info['attempts'], 1)
+        self.assertGreater(info['next_retry_at'], NOW)
+
+
+class JudgeGuardTests(unittest.TestCase):
+    def _session(self, sid, state='merged'):
+        return {
+            'session_id': sid,
+            'pr_state': state,
+            'pr_merged': state == 'merged',
+            'last_observation_at': NOW,
+            'pr_title': 'Fix the widget',
+            'input': 'trace input',
+            'output': 'trace output',
+            'observations': [{'type': 'TOOL', 'name': 'delegate_reviewer', 'input': 'diff', 'output': 'verdict'}],
+        }
+
+    def test_one_failure_does_not_stop_the_next_session(self):
+        seen = []
+
+        def complete(session, prompt, model):
+            seen.append(session['session_id'])
+            if session['session_id'].endswith('#1'):
+                raise RuntimeError('temporary')
+            return {'value': 3, 'comment': 'ok', 'tokens': 4}
+
+        upserts = []
+        state = {}
+        calls_n, tokens = apply_judge(
+            [self._session('OWNER/REPO#1'), self._session('OWNER/REPO#2')],
+            state, PROMPT, MODEL, NOW, complete, lambda key, answer: upserts.append(key))
+        self.assertEqual(seen, ['OWNER/REPO#1', 'OWNER/REPO#2'])
+        self.assertEqual(calls_n, 2)
+        self.assertEqual(tokens, 4)
+        self.assertEqual(len(upserts), 1)
+
+    def test_backoff_and_give_up(self):
+        def complete(session, prompt, model):
+            raise RuntimeError('still down')
+
+        state = {}
+        key_session = self._session('OWNER/REPO#9')
+        apply_judge([key_session], state, PROMPT, MODEL, NOW, complete, lambda *a: None, max_attempts=2)
+        key = judge_key('OWNER/REPO#9', prompt_sha256(PROMPT), MODEL)
+        self.assertEqual(state[key]['status'], 'retry')
+        later = state[key]['next_retry_at']
+        calls = []
+        apply_judge([key_session], state, PROMPT, MODEL, later - datetime.timedelta(seconds=1),
+                    lambda *a: calls.append(1), lambda *a: None, max_attempts=2)
+        self.assertEqual(calls, [])
+        apply_judge([key_session], state, PROMPT, MODEL, later, complete, lambda *a: None, max_attempts=2)
+        self.assertEqual(state[key]['status'], 'gave_up')
+        apply_judge([key_session], state, PROMPT, MODEL, later + datetime.timedelta(hours=1),
+                    lambda *a: calls.append(1), lambda *a: None)
+        self.assertEqual(calls, [])
+
+    def test_call_cap(self):
+        def complete(session, prompt, model):
+            return {'value': 1, 'comment': 'x', 'tokens': 1}
+
+        sessions = [self._session('OWNER/REPO#%d' % n) for n in range(5)]
+        calls_n, _tokens = apply_judge(sessions, {}, PROMPT, MODEL, NOW, complete, lambda *a: None, max_calls=2)
+        self.assertEqual(calls_n, 2)
+
+    def test_message_includes_trace_text_and_truncates(self):
+        session = self._session('OWNER/REPO#3')
+        session['input'] = 'A' * 2000
+        text = assemble_judge_user_message(session, token_budget=80)
+        self.assertIn('PR title: Fix the widget', text)
+        self.assertIn('PR state: merged', text)
+        self.assertIn('delegate_reviewer', text)
+        self.assertIn('trace output', text)
+        self.assertLessEqual(len(text), 80 * 4)
+        self.assertIn('[truncated]', text)
+
+    def test_judge_disabled_by_default(self):
+        old = os.environ.pop('JUDGE_ENABLED', None)
+        try:
+            self.assertFalse(judge_enabled())
+        finally:
+            if old is not None:
+                os.environ['JUDGE_ENABLED'] = old

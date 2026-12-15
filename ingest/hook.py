@@ -69,7 +69,6 @@ class PgStore:
     def insert_pending(self, delivery_id, event, repo):
         conn = connect('obs-hook')
         try:
-            ensure_schema(conn)
             inserted = insert_pending(conn, delivery_id, event, repo)
             conn.commit()
             return inserted

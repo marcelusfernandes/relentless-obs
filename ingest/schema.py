@@ -41,8 +41,16 @@ CREATE TABLE IF NOT EXISTS judge_applied (
   value double precision,
   comment text,
   created_at timestamptz NOT NULL DEFAULT now(),
+  attempts int NOT NULL DEFAULT 0,
+  next_retry_at timestamptz,
+  status text NOT NULL DEFAULT 'applied',
+  error text,
   PRIMARY KEY (session_id, prompt_sha, model_id)
 );
+ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0;
+ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS next_retry_at timestamptz;
+ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'applied';
+ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS error text;
 """
 
 

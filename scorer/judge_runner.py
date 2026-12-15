@@ -1,14 +1,14 @@
 """LLM judge for closed sessions only.
 
 Call contract:
-  apply_judge(...) calls `complete` only for sessions that are judge-eligible
-  and whose (session_id, prompt sha256, model id) key is not already stored.
-  `upsert` runs only after `complete` returns. If `complete` raises, nothing
-  is written.
+  apply_judge(...) calls `complete` only for sessions that are judge-eligible,
+  under the per-cycle cap, and not waiting on backoff or already applied/gave_up.
+  `upsert` runs only after `complete` returns. A failure is caught per session:
+  attempts and next_retry_at are recorded, and the next session still runs.
 
-The model id is JUDGE_MODEL. When it or OPENROUTER_API_KEY is unset this
-process prints judge_calls=0 judge_tokens=0 and does not make an HTTP call.
-score_dogfood.py does not import this module.
+JUDGE_ENABLED defaults to false, so a deploy does not call the model until an
+operator turns it on. The model id is JUDGE_MODEL. This module is not imported
+by the deterministic scorer.
 """
 import base64
 import datetime
@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -25,9 +26,13 @@ except ImportError:
     from scorer.eligibility import judge_eligible, judge_key, prompt_sha256
 
 try:
-    from ingest.store import connect, ensure_schema, load_judge_keys, load_run_sessions, record_judge
+    from ingest.store import (
+        connect, ensure_schema, load_judge_state, load_run_sessions, record_judge, record_judge_failure,
+    )
 except ImportError:
-    from store import connect, ensure_schema, load_judge_keys, load_run_sessions, record_judge
+    from store import (
+        connect, ensure_schema, load_judge_state, load_run_sessions, record_judge, record_judge_failure,
+    )
 
 JUDGE_NS = uuid.UUID('b8c1d2e3-4f50-4a6b-9c7d-0e1f2a3b4c5d')
 SCORE_NAME = 'reviewer_review_quality'
@@ -37,14 +42,93 @@ def judge_score_id(key):
     return str(uuid.uuid5(JUDGE_NS, '|'.join(key)))
 
 
-def apply_judge(sessions, done, prompt, model_id, now, complete, upsert, idle_s=None):
-    """Return (calls, tokens). `done` is a set of judge keys, mutated on success."""
+def judge_enabled():
+    """Off unless JUDGE_ENABLED is an explicit truthy value. Default is false."""
+    return os.environ.get('JUDGE_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _lookup(state, key):
+    if isinstance(state, dict):
+        info = state.get(key) or {}
+        return info if isinstance(info, dict) else {'status': 'applied'}
+    if key in state:
+        return {'status': 'applied'}
+    return {}
+
+
+def _remember(state, key, info):
+    if isinstance(state, dict):
+        state[key] = info
+    elif info.get('status') == 'applied':
+        state.add(key)
+
+
+def chars_for_tokens(token_budget):
+    return max(0, int(token_budget)) * 4
+
+
+def _clip(text, limit):
+    text = text or ''
+    if limit <= 0:
+        return ''
+    if len(text) <= limit:
+        return text
+    marker = '\n...[truncated]'
+    if limit <= len(marker):
+        return text[:limit]
+    return text[:limit - len(marker)] + marker
+
+
+def assemble_judge_user_message(session, token_budget=None):
+    """Trace input/output, key observations, and PR title/state, clipped to a token budget.
+
+    The budget is approximate (4 characters per token). Header, input, output,
+    and observations each get a share so a long trace cannot crowd out the rest.
+    This is the same kind of material the Langfuse evaluator grades.
+    """
+    if token_budget is None:
+        token_budget = int(os.environ.get('JUDGE_TOKEN_BUDGET', '8000'))
+    budget = chars_for_tokens(token_budget)
+    header = 'PR title: %s\nPR state: %s\n' % (session.get('pr_title') or '', session.get('pr_state') or '')
+    header = _clip(header, budget)
+    lines = []
+    for obs in session.get('observations') or []:
+        if isinstance(obs, str):
+            lines.append(obs)
+            continue
+        lines.append('%s %s\n%s\n%s' % (
+            obs.get('type') or '', obs.get('name') or '',
+            obs.get('input') or '', obs.get('output') or ''))
+    blocks = (
+        ('input:\n', session.get('input') or ''),
+        ('output:\n', session.get('output') or ''),
+        ('observations:\n', '\n'.join(lines)),
+    )
+    rest = budget - len(header)
+    share = rest // len(blocks) if rest > 0 else 0
+    parts = [header]
+    for label, body in blocks:
+        room = max(0, share - len(label))
+        parts.append(label[:share] + _clip(body, room))
+    return ''.join(parts)
+
+
+def apply_judge(sessions, state, prompt, model_id, now, complete, upsert, idle_s=None,
+                fetch=None, on_failure=None, max_calls=None, max_attempts=None):
+    """Return (calls, tokens). One session's failure does not stop the others."""
     if idle_s is None:
         idle_s = int(os.environ.get('JUDGE_IDLE_SECONDS', '600'))
+    if max_calls is None:
+        max_calls = int(os.environ.get('JUDGE_MAX_CALLS', '20'))
+    if max_attempts is None:
+        max_attempts = int(os.environ.get('JUDGE_MAX_ATTEMPTS', '5'))
     sha = prompt_sha256(prompt)
     calls = 0
     tokens = 0
-    for session in sessions:
+    for raw in sessions:
+        if calls >= max_calls:
+            break
+        session = raw
         if not judge_eligible(
             session.get('pr_state'),
             bool(session.get('pr_merged')),
@@ -54,12 +138,40 @@ def apply_judge(sessions, done, prompt, model_id, now, complete, upsert, idle_s=
         ):
             continue
         key = judge_key(session['session_id'], sha, model_id)
-        if key in done:
+        info = _lookup(state, key)
+        if info.get('status') in ('applied', 'gave_up'):
             continue
-        answer = complete(session, prompt, model_id)
+        nxt = info.get('next_retry_at')
+        if nxt is not None and nxt > now:
+            continue
+        try:
+            if fetch is not None:
+                extra = fetch(session) or {}
+                session = dict(session)
+                session.update(extra)
+            calls += 1
+            answer = complete(session, prompt, model_id)
+        except Exception as exc:
+            attempts = int(info.get('attempts') or 0) + 1
+            if attempts >= max_attempts:
+                status = 'gave_up'
+                retry_at = None
+            else:
+                status = 'retry'
+                delay = min(6 * 3600, 60 * (2 ** (attempts - 1)))
+                retry_at = now + datetime.timedelta(seconds=delay)
+            rec = {
+                'status': status,
+                'attempts': attempts,
+                'next_retry_at': retry_at,
+                'error': str(exc)[:500],
+            }
+            _remember(state, key, rec)
+            if on_failure is not None:
+                on_failure(key, rec)
+            continue
         upsert(key, answer)
-        done.add(key)
-        calls += 1
+        _remember(state, key, {'status': 'applied', 'attempts': int(info.get('attempts') or 0), 'next_retry_at': None})
         tokens += int((answer or {}).get('tokens') or 0)
     return calls, tokens
 
@@ -74,11 +186,7 @@ def complete_openrouter(session, prompt, model_id):
         'model': model_id,
         'messages': [
             {'role': 'system', 'content': prompt},
-            {'role': 'user', 'content': json.dumps({
-                'session_id': session.get('session_id'),
-                'pr_state': session.get('pr_state'),
-                'last_observation_at': _stamp(session.get('last_observation_at')),
-            })},
+            {'role': 'user', 'content': assemble_judge_user_message(session)},
         ],
     }
     req = urllib.request.Request(
@@ -145,7 +253,51 @@ def _prompt_path():
     )
 
 
+def _as_text(value):
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, default=str)
+
+
+def _lf_get(path):
+    host = os.environ.get('LANGFUSE_HOST', 'https://us.cloud.langfuse.com').rstrip('/')
+    token = base64.b64encode(
+        (os.environ['LANGFUSE_PUBLIC_KEY'] + ':' + os.environ['LANGFUSE_SECRET_KEY']).encode()
+    ).decode()
+    req = urllib.request.Request(host + path, headers={'Authorization': 'Basic ' + token})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode('utf-8') or '{}')
+
+
+def fetch_langfuse_material(session_id):
+    """Trace input/output and a short observation list for one session."""
+    listing = _lf_get('/api/public/traces?' + urllib.parse.urlencode({'sessionId': session_id, 'limit': 20}))
+    inputs, outputs, observations = [], [], []
+    for trace in (listing.get('data') or [])[:5]:
+        tid = trace.get('id')
+        full = _lf_get('/api/public/traces/' + urllib.parse.quote(tid)) if tid else trace
+        inputs.append(_as_text(full.get('input')))
+        outputs.append(_as_text(full.get('output')))
+        for obs in (full.get('observations') or [])[:8]:
+            observations.append({
+                'name': obs.get('name') or '',
+                'type': obs.get('type') or '',
+                'input': _as_text(obs.get('input')),
+                'output': _as_text(obs.get('output')),
+            })
+    return {
+        'input': '\n\n'.join(part for part in inputs if part),
+        'output': '\n\n'.join(part for part in outputs if part),
+        'observations': observations,
+    }
+
+
 def main():
+    if not judge_enabled():
+        print('judge_calls=0 judge_tokens=0 reason=judge_disabled')
+        return 0
     model = os.environ.get('JUDGE_MODEL', '').strip()
     with open(_prompt_path()) as fh:
         prompt = fh.read()
@@ -158,14 +310,23 @@ def main():
         ensure_schema(conn)
         conn.commit()
         sessions = load_run_sessions(conn)
-        done = load_judge_keys(conn)
+        state = load_judge_state(conn)
 
         def upsert(key, answer):
             push_langfuse(key, answer)
             record_judge(conn, key, answer)
             conn.commit()
 
-        calls, tokens = apply_judge(sessions, done, prompt, model, now, complete_openrouter, upsert)
+        def on_failure(key, rec):
+            record_judge_failure(conn, key, rec)
+            conn.commit()
+
+        def fetch(session):
+            return fetch_langfuse_material(session['session_id'])
+
+        calls, tokens = apply_judge(
+            sessions, state, prompt, model, now, complete_openrouter, upsert,
+            fetch=fetch, on_failure=on_failure)
     finally:
         conn.close()
     print('judge_calls=%d judge_tokens=%d' % (calls, tokens))

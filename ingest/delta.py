@@ -81,7 +81,8 @@ def gather_sources(cache, full_since, until, now, overlap_hours, github_overlap_
     if lf_cursor and cache.get('obs'):
         start, lf_mode = observation_from(lf_cursor, overlap_hours, full_since)
         obs = merge_by(cache.get('obs') or [], fetch_obs(start, until), lambda row: row['id'])
-        scores = merge_by(cache.get('scores') or [], fetch_scores(lf_cursor) or [], lambda row: row['id'])
+        # Same overlap window as observations. merge_by keeps one row per score id.
+        scores = merge_by(cache.get('scores') or [], fetch_scores(start) or [], lambda row: row['id'])
     else:
         start, lf_mode = observation_from(None, overlap_hours, full_since)
         obs = list(fetch_obs(start, until) or [])

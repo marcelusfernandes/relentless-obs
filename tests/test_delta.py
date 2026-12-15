@@ -40,8 +40,8 @@ class DeltaTests(unittest.TestCase):
             return [{'id': 'o2', 'sessionId': 'OWNER/REPO#2'}]
 
         def fetch_scores(since):
-            self.assertEqual(since, '2026-06-01T00:00:00Z')
-            return [{'id': 's2', 'name': 'cost_total'}]
+            self.assertEqual(since, '2026-05-31T23:00:00Z')
+            return [{'id': 's1', 'name': 'resolved', 'value': 1}, {'id': 's2', 'name': 'cost_total'}]
 
         issues, prs, obs, scores, payload = gather_sources(
             cache, '2026-01-01', UNTIL, NOW, 1, 1, fetch_issues, fetch_prs, fetch_obs, fetch_scores)
@@ -49,6 +49,7 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual([row for row in prs if row['number'] == 9][0]['title'], 'updated pr')
         self.assertEqual(sorted(row['id'] for row in obs), ['o1', 'o2'])
         self.assertEqual(sorted(row['id'] for row in scores), ['s1', 's2'])
+        self.assertEqual([row for row in scores if row['id'] == 's1'][0]['value'], 1)
         self.assertEqual(payload['github_mode'], 'delta')
         self.assertEqual(payload['langfuse_mode'], 'incremental')
         self.assertEqual(payload['github_cursor'], NOW)

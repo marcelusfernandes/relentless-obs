@@ -129,24 +129,48 @@ def last_run_at(conn):
 def load_run_sessions(conn):
     """Session rows the judge uses. pr_state 'merged' means the PR merged."""
     with conn.cursor() as cur:
-        cur.execute('SELECT session_id, pr_state, ended_at FROM runs')
+        cur.execute(
+            """
+            SELECT r.session_id, r.pr_state, r.ended_at, r.issue_title,
+                   (SELECT p.title FROM prs p
+                     WHERE p.repo = r.repo AND p.pr_number = r.pr_number
+                     LIMIT 1)
+            FROM runs r
+            """
+        )
         rows = cur.fetchall()
     out = []
-    for session_id, pr_state, ended_at in rows:
+    for session_id, pr_state, ended_at, issue_title, pr_title in rows:
         state = pr_state or ''
         out.append({
             'session_id': session_id,
             'pr_state': state,
             'pr_merged': state.lower() == 'merged',
             'last_observation_at': ended_at,
+            'pr_title': pr_title or issue_title or '',
         })
     return out
 
 
-def load_judge_keys(conn):
+def load_judge_state(conn):
+    """key -> {status, attempts, next_retry_at}. status is applied, retry, or gave_up."""
     with conn.cursor() as cur:
-        cur.execute('SELECT session_id, prompt_sha, model_id FROM judge_applied')
-        return {(row[0], row[1], row[2]) for row in cur.fetchall()}
+        cur.execute(
+            'SELECT session_id, prompt_sha, model_id, status, attempts, next_retry_at FROM judge_applied'
+        )
+        rows = cur.fetchall()
+    out = {}
+    for session_id, prompt_sha, model_id, status, attempts, next_retry_at in rows:
+        out[(session_id, prompt_sha, model_id)] = {
+            'status': status or 'applied',
+            'attempts': attempts or 0,
+            'next_retry_at': next_retry_at,
+        }
+    return out
+
+
+def load_judge_keys(conn):
+    return {key for key, info in load_judge_state(conn).items() if info.get('status') == 'applied'}
 
 
 def record_judge(conn, key, answer):
@@ -154,12 +178,33 @@ def record_judge(conn, key, answer):
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO judge_applied (session_id, prompt_sha, model_id, value, comment)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO judge_applied (session_id, prompt_sha, model_id, value, comment, status, next_retry_at, error)
+            VALUES (%s, %s, %s, %s, %s, 'applied', NULL, NULL)
             ON CONFLICT (session_id, prompt_sha, model_id)
-            DO UPDATE SET value = EXCLUDED.value, comment = EXCLUDED.comment, created_at = now()
+            DO UPDATE SET value = EXCLUDED.value, comment = EXCLUDED.comment, created_at = now(),
+                          status = 'applied', next_retry_at = NULL, error = NULL
             """,
             (session_id, prompt_sha, model_id, answer.get('value'), (answer.get('comment') or '')[:2000]),
+        )
+
+
+def record_judge_failure(conn, key, rec):
+    session_id, prompt_sha, model_id = key
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO judge_applied (
+              session_id, prompt_sha, model_id, attempts, next_retry_at, status, error
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (session_id, prompt_sha, model_id)
+            DO UPDATE SET attempts = EXCLUDED.attempts, next_retry_at = EXCLUDED.next_retry_at,
+                          status = EXCLUDED.status, error = EXCLUDED.error
+            """,
+            (
+                session_id, prompt_sha, model_id, rec.get('attempts') or 0,
+                rec.get('next_retry_at'), rec.get('status') or 'retry', (rec.get('error') or '')[:500],
+            ),
         )
 
 

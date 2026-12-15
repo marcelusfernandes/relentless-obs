@@ -156,10 +156,20 @@ def _sleep(seconds):
         time.sleep(min(1.0, end - time.time()))
 
 
+def _ensure_once(conn, ready):
+    """Schema is created when the process starts, not on every delivery or cycle."""
+    if ready[0]:
+        return
+    ensure_schema(conn)
+    conn.commit()
+    ready[0] = True
+
+
 def serve():
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     sys.stderr.write('[worker] loop started\n')
+    ready = [False]
     while not STOP:
         try:
             conn = connect('obs-worker')
@@ -169,8 +179,7 @@ def serve():
             continue
         fh = None
         try:
-            ensure_schema(conn)
-            conn.commit()
+            _ensure_once(conn, ready)
             action, wait_s = decide(conn)
             if action in ('wait', 'idle'):
                 _sleep(min(wait_s, 5.0))

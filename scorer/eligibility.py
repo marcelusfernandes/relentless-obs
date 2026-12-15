@@ -10,7 +10,7 @@ Its idempotency key is (session_id, sha256 of the judge prompt, judge model id).
 The model id always comes from the caller (JUDGE_MODEL). There is no default.
 
 This module is the call contract shared with the incremental scorer. It does
-not import score_dogfood and it does not call a model.
+not import the deterministic scorer and it does not call a model.
 """
 import datetime
 import hashlib
