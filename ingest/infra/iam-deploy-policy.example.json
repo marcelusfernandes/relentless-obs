@@ -1,0 +1,31 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublishReleaseBundle",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::RELEASE_BUCKET/RELEASE_PREFIX/current",
+        "arn:aws:s3:::RELEASE_BUCKET/RELEASE_PREFIX/releases/*"
+      ]
+    },
+    {
+      "Sid": "ReadReleasePrefix",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::RELEASE_BUCKET/RELEASE_PREFIX/*"
+    },
+    {
+      "Sid": "ListReleasePrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::RELEASE_BUCKET",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["RELEASE_PREFIX", "RELEASE_PREFIX/*"]
+        }
+      }
+    }
+  ]
+}

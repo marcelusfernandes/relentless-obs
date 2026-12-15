@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for a new obs release every 2 minutes
+
+[Timer]
+OnBootSec=45
+OnUnitActiveSec=2min
+AccuracySec=20s
+Persistent=true
+Unit=obs-deploy.service
+
+[Install]
+WantedBy=timers.target

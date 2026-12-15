@@ -2,7 +2,7 @@
 """Create (idempotently) the Langfuse LLM connection + reviewer-quality evaluator + evaluation rule.
 Rule is created DISABLED unless --enable is passed. Never prints secrets.
   set -a; . ./.env; set +a
-  python3 setup_reviewer_judge.py [--enable] [--sampling 1.0] [--model anthropic/claude-haiku-5.5]
+  python3 setup_reviewer_judge.py [--enable] [--sampling 1.0] [--model "$JUDGE_MODEL"]
 """
 import argparse, base64, json, os, urllib.error, urllib.request
 
@@ -23,7 +23,9 @@ RULE_NAME = 'reviewer verdict quality (relentless-cloud dogfood)'
 PROMPT = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reviewer_judge_prompt.txt')).read()
 
 ap = argparse.ArgumentParser(); ap.add_argument('--enable', action='store_true'); ap.add_argument('--sampling', type=float, default=1.0)
-ap.add_argument('--model', default='anthropic/claude-haiku-5.5'); a = ap.parse_args()
+ap.add_argument('--model', default=os.environ.get('JUDGE_MODEL', '')); a = ap.parse_args()
+if not a.model:
+    raise SystemExit('Set JUDGE_MODEL or pass --model. No model id is hardcoded.')
 
 key = os.environ['OPENROUTER_API_KEY']
 st, d = api('PUT', '/api/public/llm-connections', {'provider': PROVIDER, 'adapter': 'openai', 'secretKey': key,

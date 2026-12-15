@@ -9,7 +9,10 @@ scores via GET /api/public/v3/scores.
 Incremental behaviour (see STATE_DIR):
   * observations are cached (obs_state.json) and only the window [watermark - OBS_OVERLAP_HOURS, now] is re-fetched;
   * each session gets a fingerprint = sha256(SCORER_VERSION, scope prefixes, session observation summary, issue state/updatedAt,
-    PR state/updatedAt/head sha/check rollup). Only sessions whose fingerprint changed (new/altered) are recomputed;
+    PR state/updatedAt/head sha/check rollup, growth_key). growth_key is (session, last observation timestamp,
+    observation count) from scorer/eligibility.py, so a live session is recomputed instead of keeping a partial score.
+    Only sessions whose fingerprint changed (new/altered) are recomputed.
+  * The LLM judge is NOT this file. scorer/judge_runner.py scores only closed sessions and is the only path that spends tokens.
   * only scores whose value/comment changed are pushed (so a score timestamp does not move when nothing changed);
   * scores that no longer apply (e.g. cost_per_resolution after resolved flips to 0, a PR that vanished) are deleted.
   Use --full to ignore the cached fingerprints/observations and recompute everything (the state is rewritten).
@@ -34,6 +37,10 @@ Score names (session-level unless noted):
   (refusal is the desired outcome).
 """
 import argparse, base64, collections, concurrent.futures, datetime, hashlib, json, time, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request, uuid
+try:
+    from eligibility import growth_key
+except ImportError:  # repo root on sys.path (tests, python -m)
+    from scorer.eligibility import growth_key
 
 TURN_CAP = 120
 SESSION_RE = re.compile(r'^(?P<repo>[^/#]+/relentless-cloud-dogfood)#(?P<issue>\d+)$')
@@ -234,8 +241,11 @@ def rollup_sig(roll):
 def fingerprint(session, issue_n, obs, issue, prs_for_issue, scope_prefixes):
     """Everything that can change a session's scores: its Langfuse observations, its issue, its PRs (state, head sha, checks)."""
     cost = round(sum((o.get('totalCost') or 0) for o in obs), 6)
+    last_obs = max((o.get('endTime') or o.get('startTime') or '') for o in obs)
     payload = dict(v=SCORER_VERSION, scope=scope_prefixes, n=len(obs), traces=len({o['traceId'] for o in obs}), cost=cost,
                    last_start=max(o['startTime'] for o in obs), last_end=max((o.get('endTime') or '') for o in obs),
+                   # growth changes when the session gains observations, so a live session is not left on a partial score.
+                   growth=growth_key(session, last_obs, len(obs)),
                    errors=sum(1 for o in obs if o.get('level') == 'ERROR'),
                    issue=[issue.get(k) for k in ('state', 'stateReason', 'title', 'updatedAt')] + [sorted(l['name'] for l in issue.get('labels') or [])] if issue else None,
                    prs=sorted([p['number'], p['state'], p['mergedAt'], p.get('updatedAt'), p.get('headRefOid'), p['title'], rollup_sig(p.get('statusCheckRollup'))]

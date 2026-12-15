@@ -7,6 +7,14 @@ Usage: python3 ingest.py [--since 2026-10-01] [--repo OWNER/REPO] [--obs-cache o
 """
 import argparse, base64, collections, concurrent.futures as cf, datetime, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 import psycopg2, psycopg2.extras
+try:
+    from delta import gather_sources, load_cache, save_cache
+    from schema import apply_extra_schema
+    from store import record_cursors
+except ImportError:
+    from ingest.delta import gather_sources, load_cache, save_cache
+    from ingest.schema import apply_extra_schema
+    from ingest.store import record_cursors
 
 SESSION_RE = re.compile(r'^(?P<repo>[^/#]+/[^/#]+)#(?P<issue>\d+)$')
 ERR_MSG_RE = re.compile(r'error|fail|denied|exception|forbidden|timeout|invalid', re.I)
@@ -58,7 +66,7 @@ CREATE TABLE IF NOT EXISTS ingest_log (id serial PRIMARY KEY, ran_at timestamptz
 """
 
 _AUTH = None
-def lf(path, retries=5):
+def lf(path, retries=5, http_errors='exit'):
     global _AUTH
     if _AUTH is None:
         _AUTH = base64.b64encode((os.environ['LANGFUSE_PUBLIC_KEY'] + ':' + os.environ['LANGFUSE_SECRET_KEY']).encode()).decode()
@@ -70,6 +78,8 @@ def lf(path, retries=5):
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503) and i < retries - 1:
                 time.sleep(25 if e.code == 429 else 2 ** i); continue   # 429: Langfuse allows 30 req/min on v2 observations (retryAfter ~25s)
+            if http_errors == 'raise':
+                raise
             raise SystemExit('Langfuse GET %s -> HTTP %s' % (path.split('?')[0], e.code))
 
 def fetch_observations(since, until):
@@ -81,12 +91,24 @@ def fetch_observations(since, until):
         cursor = d.get('meta', {}).get('cursor')
         if not cursor or not d.get('data'): return rows
 
-def fetch_scores():
+def _fetch_score_pages(suffix, http_errors):
     got, cursor = [], None
     while True:
-        d = lf('/api/public/v3/scores?limit=100&fields=core&fields=subject&fields=details' + ('&cursor=' + urllib.parse.quote(cursor) if cursor else ''))
+        d = lf('/api/public/v3/scores?limit=100&fields=core&fields=subject&fields=details' + suffix + ('&cursor=' + urllib.parse.quote(cursor) if cursor else ''), http_errors=http_errors)
         got += d.get('data', []); cursor = d.get('meta', {}).get('cursor')
         if not cursor or not d.get('data'): return got
+
+def fetch_scores(since=None):
+    """Full list, or a delta when `since` is set. A 400 on fromTimestamp falls back to the full list."""
+    if not since:
+        return _fetch_score_pages('', 'exit')
+    try:
+        return _fetch_score_pages('&fromTimestamp=' + urllib.parse.quote(since), 'raise')
+    except urllib.error.HTTPError as e:
+        if e.code == 400:
+            print('warn: scores fromTimestamp was rejected; fetching the full score list', file=sys.stderr)
+            return _fetch_score_pages('', 'exit')
+        raise SystemExit('Langfuse GET /api/public/v3/scores -> HTTP %s' % e.code)
 
 def gh_json(*args):
     p = subprocess.run(['gh'] + list(args), capture_output=True, text=True)
@@ -165,13 +187,46 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--since', default='2026-10-01'); ap.add_argument('--repo', default=os.environ.get('GITHUB_REPO'), required=not os.environ.get('GITHUB_REPO'))
     ap.add_argument('--obs-cache', default='')
+    ap.add_argument('--incremental', action='store_true', help='GitHub delta + Langfuse since the stored cursor, merged into the local snapshot')
+    ap.add_argument('--full', action='store_true', help='with --incremental, ignore the snapshot and refetch everything')
+    ap.add_argument('--state-dir', default=os.environ.get('INGEST_STATE_DIR', ''))
     a = ap.parse_args()
     until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime('%Y-%m-%dT00:00:00Z')
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    issue_fields = 'number,title,state,stateReason,createdAt,closedAt,labels,updatedAt'
+    pr_fields = 'number,title,state,mergedAt,createdAt,updatedAt,headRefName,closingIssuesReferences,statusCheckRollup,additions,deletions,changedFiles,url'
 
-    # ---- GitHub
-    issues = gh_json('issue', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json', 'number,title,state,stateReason,createdAt,closedAt,labels') or []
-    prs = gh_json('pr', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json',
-                  'number,title,state,mergedAt,createdAt,headRefName,closingIssuesReferences,statusCheckRollup,additions,deletions,changedFiles,url') or []
+    def fetch_issue_list(day):
+        cmd = ['issue', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json', issue_fields]
+        if day:
+            cmd += ['--search', 'updated:>=%s' % day]
+        return gh_json(*cmd) or []
+
+    def fetch_pr_list(day):
+        cmd = ['pr', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json', pr_fields]
+        if day:
+            cmd += ['--search', 'updated:>=%s' % day]
+        return gh_json(*cmd) or []
+
+    payload = None
+    state_path = ''
+    if a.incremental:
+        state_dir = a.state_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'state')
+        state_path = os.path.join(state_dir, 'ingest_cache.json')
+        cache = None if a.full else load_cache(state_path)
+        overlap_h = int(os.environ.get('INGEST_OVERLAP_HOURS', '1'))
+
+        def fetch_obs(start, until_):
+            return fetch_observations(start, until_)
+
+        issues, prs, obs, scores, payload = gather_sources(
+            cache, a.since, until, now_iso, overlap_h, 1,
+            fetch_issue_list, fetch_pr_list, fetch_obs, fetch_scores)
+        print('ingest mode github=%s langfuse=%s' % (payload['github_mode'], payload['langfuse_mode']), file=sys.stderr)
+    else:
+        # ---- GitHub (full snapshot; same result shape as before, plus updatedAt)
+        issues = fetch_issue_list(None)
+        prs = fetch_pr_list(None)
     with cf.ThreadPoolExecutor(6) as ex:
         rounds = dict(zip([p['number'] for p in prs], ex.map(lambda p: ci_rounds(a.repo, p['headRefName']), prs)))
     pr_rows, by_issue = [], collections.defaultdict(list)
@@ -187,16 +242,17 @@ def main():
                    ','.join(l['name'] for l in i.get('labels') or [])) for i in issues]
     issue_by_n = {i['number']: i for i in issues}
 
-    # ---- Langfuse
-    if a.obs_cache and os.path.exists(a.obs_cache): obs = json.load(open(a.obs_cache))
-    else:
-        obs = fetch_observations(a.since + 'T00:00:00Z', until)
-        if a.obs_cache: json.dump(obs, open(a.obs_cache, 'w'))
+    # ---- Langfuse (incremental mode already filled obs/scores from the cursor + snapshot)
+    if not a.incremental:
+        if a.obs_cache and os.path.exists(a.obs_cache): obs = json.load(open(a.obs_cache))
+        else:
+            obs = fetch_observations(a.since + 'T00:00:00Z', until)
+            if a.obs_cache: json.dump(obs, open(a.obs_cache, 'w'))
+        scores = fetch_scores()
     sess_obs = collections.defaultdict(list)
     for o in obs:
         m = SESSION_RE.match(o.get('sessionId') or '')
         if m and m.group('repo') == a.repo: sess_obs[o['sessionId']].append(o)
-    scores = fetch_scores()
     score_rows = []
     for s in scores:
         sub = s.get('subject') or {}
@@ -301,6 +357,7 @@ def main():
     conn = psycopg2.connect(host=os.environ['PG_HOST'], user=os.environ['PG_USER'], password=os.environ['PG_PASSWORD'], dbname=os.environ['PG_DB'], connect_timeout=15)
     with conn, conn.cursor() as cur:
         cur.execute(SCHEMA)
+        apply_extra_schema(cur)
         def up(table, cols, pk, rows):
             if not rows: return
             idx = [cols.index(k) for k in pk]
@@ -341,6 +398,10 @@ def main():
         # the scorer deletes obsolete scores in Langfuse, so mirror that here
         if score_rows: gone('scores', 'DELETE FROM scores WHERE NOT score_id = ANY(%s)', ([r_[0] for r_ in score_rows],))
         cur.execute('INSERT INTO ingest_log (runs, prs, issues, scores, observations) VALUES (%s,%s,%s,%s,%s)', (len(run_rows), len(pr_rows), len(issue_rows), len(score_rows), len(obs)))
+        if payload:
+            record_cursors(conn, payload['github_cursor'], payload['langfuse_cursor'])
+    if payload and state_path:
+        save_cache(state_path, payload)
     print('ingested: runs=%d prs=%d issues=%d scores=%d traces=%d tools=%d (observations read: %d)' % (len(run_rows), len(pr_rows), len(issue_rows), len(score_rows), len(trace_rows), len(tool_rows), len(obs)))
 
 if __name__ == '__main__':
