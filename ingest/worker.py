@@ -47,6 +47,7 @@ except ImportError:
     )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STDERR_TAIL = 1500
 STOP = False
 
 
@@ -82,7 +83,29 @@ def run_pipeline(full=False):
     env = os.environ.copy()
     env['PYTHONPATH'] = ROOT + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
     for cmd in cmds:
-        subprocess.run(cmd, cwd=ROOT, env=env, check=True, timeout=timeout)
+        run_step(cmd, env, timeout)
+
+
+def run_step(cmd, env, timeout):
+    """Run one pipeline step. Its stderr is still echoed to the container log,
+    and its tail rides on the raised error so ingest_runs.error says why it failed."""
+    p = subprocess.run(cmd, cwd=ROOT, env=env, timeout=timeout, stderr=subprocess.PIPE, text=True)
+    if p.stderr:
+        sys.stderr.write(p.stderr)
+        sys.stderr.flush()
+    if p.returncode != 0:
+        raise subprocess.CalledProcessError(p.returncode, cmd, stderr=p.stderr)
+
+
+def error_text(exc):
+    text = '%s: %s' % (type(exc).__name__, exc)
+    tail = getattr(exc, 'stderr', None) or ''
+    if isinstance(tail, bytes):
+        tail = tail.decode('utf-8', 'replace')
+    tail = tail.strip()
+    if tail:
+        text += '\nstderr tail:\n' + tail[-STDERR_TAIL:]
+    return text[:2000]
 
 
 def execute(conn, reason, full=False):
@@ -97,7 +120,7 @@ def execute(conn, reason, full=False):
     try:
         run_pipeline(full=full)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        text = ('%s: %s' % (type(exc).__name__, exc))[:2000]
+        text = error_text(exc)
         finish_requests(conn, ids, 'error', text)
         finish_run(conn, run_id, 'error', text)
         conn.commit()

@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 # gh is pinned by version and the sha256 of the official release tarball.
 ARG TARGETARCH
-ARG GH_VERSION=2.62.0
+ARG GH_VERSION=2.103.0
 COPY ingest/infra/gh-checksums.sha256 /tmp/gh-checksums.txt
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
