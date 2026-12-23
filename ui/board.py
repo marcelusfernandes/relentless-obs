@@ -31,10 +31,30 @@ def iso(value):
 
 
 def split_labels(text):
-    """The ingest stores labels as one comma-joined string."""
+    """The old `issues.labels` column: one comma-joined string. A label that itself
+    contains a comma cannot be told apart there, so it is only the fallback."""
     if not text:
         return []
     return [part for part in str(text).split(',') if part]
+
+
+def row_labels(row):
+    """Exact label names of an issue row.
+
+    `issues.labels_json` (a JSON list, written by the ingest since this column was
+    added) keeps a label such as `area,state:review` whole. Rows written before
+    that have NULL there and fall back to the comma-joined `issues.labels`, which
+    stays as it was for the Metabase cards.
+    """
+    exact = row.get('labels_json')
+    if isinstance(exact, str):
+        try:
+            exact = json.loads(exact)
+        except ValueError:
+            exact = None
+    if isinstance(exact, list):
+        return [str(name) for name in exact if isinstance(name, str) and name]
+    return split_labels(row.get('labels'))
 
 
 def derive_column(labels, state='open'):
@@ -79,7 +99,7 @@ def pr_view(row):
 
 
 def issue_card(repo, row, pr_row):
-    labels = split_labels(row.get('labels'))
+    labels = row_labels(row)
     state = 'closed' if (row.get('state') or '').lower() == 'closed' else 'open'
     column, anomaly = derive_column(labels, state)
     number = row['issue_number']

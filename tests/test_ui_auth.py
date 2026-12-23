@@ -67,7 +67,7 @@ class LoginTests(unittest.TestCase):
     def test_decider_gets_session_cookie(self):
         app, _store, http = make_app()
         state, nonce = start_login(app)
-        response = callback(app, 'alice', state, nonce)  # allowlist has "Alice": case-insensitive
+        response = callback(app, 'alice', state, nonce)  # alice's account id is on the list
         self.assertEqual(response.status, 302)
         self.assertEqual(response.header('Location'), ORIGIN + '/')
         session_cookie = [c for c in response.header_all('Set-Cookie') if c.startswith('__Host-obs_board=')][0]

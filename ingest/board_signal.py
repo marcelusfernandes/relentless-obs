@@ -30,6 +30,16 @@ def issue_milestone(issue):
     return int(number) if isinstance(number, int) and not isinstance(number, bool) else None
 
 
+def issue_label_names(issue):
+    """Exact label names of a `gh issue list --json labels` row, in GitHub's order.
+
+    Stored whole in `issues.labels_json`. The old `issues.labels` column keeps the
+    comma-joined form for the Metabase cards, where a label with a comma reads as two.
+    """
+    labels = issue.get('labels') if isinstance(issue, dict) else None
+    return [str(l['name']) for l in labels or [] if isinstance(l, dict) and l.get('name')]
+
+
 def cache_lacks_milestone(cache):
     """True when a cached GitHub snapshot predates the milestone field.
 

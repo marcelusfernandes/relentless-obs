@@ -243,8 +243,10 @@ def main():
         for n in set(nums): by_issue[n].append(p)
         pr_rows.append((a.repo, p['number'], issue, p['title'], p['headRefName'], p['state'].lower(), bool(p['mergedAt']), ci[p['number']],
                         rounds.get(p['number']), p.get('additions'), p.get('deletions'), p.get('changedFiles'), ts(p['createdAt']), ts(p['mergedAt']), p['url']))
+    # labels: comma-joined, unchanged for the Metabase cards. labels_json: the exact list (a label may contain a comma).
     issue_rows = [(a.repo, i['number'], i['title'], i['state'].lower(), i.get('stateReason'), ts(i['createdAt']), ts(i['closedAt']),
-                   ','.join(l['name'] for l in i.get('labels') or []), board_signal.issue_milestone(i), ts(i.get('updatedAt'))) for i in issues]
+                   ','.join(board_signal.issue_label_names(i)), board_signal.issue_label_names(i),
+                   board_signal.issue_milestone(i), ts(i.get('updatedAt'))) for i in issues]
     try:
         ms_rows = board_signal.milestone_rows(a.repo, board_signal.fetch_milestones(gh_api, a.repo))
     except Exception as e:
@@ -380,7 +382,8 @@ def main():
             sets = ', '.join('%s=EXCLUDED.%s' % (c, c) for c in cols if c not in pk)
             sql = 'INSERT INTO %s (%s) VALUES %%s ON CONFLICT (%s) DO UPDATE SET %s' % (table, ', '.join(cols), ', '.join(pk), sets)
             psycopg2.extras.execute_values(cur, sql, rows)
-        up('issues', ['repo', 'issue_number', 'title', 'state', 'state_reason', 'created_at', 'closed_at', 'labels', 'milestone_number', 'updated_at'], ['repo', 'issue_number'], issue_rows)
+        up('issues', ['repo', 'issue_number', 'title', 'state', 'state_reason', 'created_at', 'closed_at', 'labels', 'labels_json', 'milestone_number', 'updated_at'], ['repo', 'issue_number'],
+           [r_[:8] + (psycopg2.extras.Json(r_[8]),) + r_[9:] for r_ in issue_rows])
         if ms_rows is not None:
             up('milestones', board_signal.MILESTONE_COLUMNS, ['repo', 'milestone_number'], ms_rows)
         up('prs', ['repo', 'pr_number', 'issue_number', 'title', 'head_ref', 'state', 'merged', 'ci_status', 'ci_rounds_total', 'additions', 'deletions', 'changed_files', 'created_at', 'merged_at', 'url'], ['repo', 'pr_number'], pr_rows)

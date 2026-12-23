@@ -6,7 +6,8 @@ pass a fake, so no test reaches GitHub.
 
 Two kinds of token:
 - the host's read-only token (GH_TOKEN) for reads of the issue and its timeline;
-- the signed-in user's token for the one write (a comment) and for `GET /user`.
+- the signed-in user's token for the one write (a comment), for `GET /user`, and
+  for the access check (`GET /repos/{repo}`) at sign-in and every few minutes.
 The user's token is never logged and never returned to the browser.
 """
 import base64
@@ -61,6 +62,25 @@ def is_bot(user):
         return False
     login = str(user.get('login') or '')
     return user.get('type') == 'Bot' or login.endswith('[bot]')
+
+
+def account_id(user):
+    """GitHub's numeric account id (stable across login renames), or None."""
+    value = (user or {}).get('id')
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def parse_expires_in(value):
+    """`expires_in` of a token answer as an int, or None when missing or not a whole number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
 
 
 def person(user):
@@ -144,21 +164,42 @@ class GitHub:
         # GitHub answers 200 with {"error": ...} for a bad or reused code.
         if not isinstance(data, dict) or not data.get('access_token'):
             raise GitHubError(status, 'token exchange')
-        expires = data.get('expires_in')
-        try:
-            expires = int(expires) if expires is not None else None
-        except (TypeError, ValueError):
-            expires = None
-        return str(data['access_token']), expires
+        return str(data['access_token']), parse_expires_in(data.get('expires_in'))
 
     def current_user(self, token):
+        """`GET /user` with the user's token. The numeric `id` is required: it is what authorizes."""
         status, _h, raw = self._call('GET', API + '/user', token=token, what='GET /user')
         if status != 200:
             raise GitHubError(status, 'GET /user')
         data = self._json(raw, 'GET /user')
-        if not isinstance(data, dict) or not data.get('login'):
+        if not isinstance(data, dict) or not data.get('login') or account_id(data) is None:
             raise GitHubError(status, 'GET /user')
         return data
+
+    def repo_access(self, token):
+        """Ask GitHub, with the user's own token, whether it can still read the target repo.
+
+        Returns 'ok', 'revoked' (401: the token was revoked or expired) or 'denied'
+        (404, a plain 403, or another repo answered: no access, the app is not
+        installed there, or the repo moved). Raises GitHubError when GitHub could not
+        answer (network, 5xx, rate limit), which the caller treats as transient.
+        """
+        status, headers, raw = self._call('GET', self._repo_url(''), token=token, what='GET repo')
+        if status == 401:
+            return 'revoked'
+        if status == 403 and (_header(headers, 'Retry-After') or _header(headers, 'X-RateLimit-Remaining') == '0'):
+            raise GitHubError(status, 'GET repo')
+        if status in (403, 404, 410):
+            return 'denied'
+        if status != 200:
+            raise GitHubError(status, 'GET repo')
+        data = self._json(raw, 'GET repo')
+        if not isinstance(data, dict) or str(data.get('full_name') or '').lower() != self.repo.lower():
+            return 'denied'
+        permissions = data.get('permissions')
+        if isinstance(permissions, dict) and permissions.get('pull') is False:
+            return 'denied'
+        return 'ok'
 
     def revoke(self, token):
         """Best effort. Never raises."""

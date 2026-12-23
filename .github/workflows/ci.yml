@@ -32,9 +32,17 @@ jobs:
           tar -xzf /tmp/caddy.tgz -C /tmp caddy
           chmod +x /tmp/caddy
           HOST=placeholder.example /tmp/caddy validate --config ingest/infra/Caddyfile --adapter caddyfile
+      - name: Postgres 16 binaries (role test of the board ui)
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends postgresql-16
+          fi
+          /usr/lib/postgresql/16/bin/initdb --version
       - name: Unit tests
         env:
           CADDY_BIN: /tmp/caddy
+          PG_BIN: /usr/lib/postgresql/16/bin
+          OBS_REQUIRE_PG_TEST: "1"
         run: |
           pip install -r requirements.txt
           python -m unittest discover -s tests -v
@@ -56,7 +64,8 @@ jobs:
       - name: Install (lockfile only)
         if: hashFiles('ui/web/package-lock.json') != ''
         working-directory: ui/web
-        run: npm ci --no-audit --no-fund
+        # --ignore-scripts: no package's install script runs in CI.
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Typecheck
         if: hashFiles('ui/web/package-lock.json') != ''
         working-directory: ui/web
@@ -89,7 +98,7 @@ jobs:
       - name: Build the board front
         if: hashFiles('ui/web/package-lock.json') != ''
         working-directory: ui/web
-        run: npm ci --no-audit --no-fund && npm run build
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
       - name: Pack the reviewed main SHA
         run: bash ingest/infra/pack-release.sh dist
       - name: Upload release bundle

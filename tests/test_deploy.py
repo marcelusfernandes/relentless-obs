@@ -27,6 +27,7 @@ class DeployTests(unittest.TestCase):
         self.bin = self.tmp / 'bin'
         self.bin.mkdir()
         self.docker_log = self.tmp / 'docker.log'
+        self.docker_stdin = self.tmp / 'docker.stdin'
         self.aws_log = self.tmp / 'aws.log'
         self._fake_aws()
         self._fake_docker()
@@ -37,8 +38,10 @@ class DeployTests(unittest.TestCase):
             'Caddyfile', 'docker-compose.yml', 'Dockerfile', 'init-metabase-db.sql',
             'deploy-pull.sh', 'render-env.sh', 'backup-db.sh', 'row-counts.sh', 'row-counts.sql',
             'obs-deploy.service', 'obs-deploy.timer', 'obs-backup.service', 'obs-backup.timer',
+            'ui_db_role.py',
         ):
             shutil.copy(INFRA / name, target / name)
+        shutil.copy(ROOT / 'ingest' / 'schema.py', stage / 'ingest' / 'schema.py')
         (stage / 'requirements.txt').write_text('psycopg2-binary\n')
         self.tarball = self.tmp / 'release.tar.gz'
         subprocess.check_call(['tar', '-czf', str(self.tarball), '-C', str(stage), '.'])
@@ -88,6 +91,8 @@ class DeployTests(unittest.TestCase):
                 *webhook*) printf '%s\\n' '{"GITHUB_WEBHOOK_SECRET":"webhook-secret-placeholder"}' ;;
                 *github-oauth*)
                   if [ "${FAKE_OAUTH:-}" != 1 ]; then echo "secret not found" >&2; exit 1; fi
+                  printf '%s\\n' '{"GITHUB_OAUTH_CLIENT_ID":"client-id-placeholder","GITHUB_OAUTH_CLIENT_SECRET":"client-secret-placeholder","UI_DECIDER_IDS":"1001, 1002"}' ;;
+                *legacy-oauth*)
                   printf '%s\\n' '{"GITHUB_OAUTH_CLIENT_ID":"client-id-placeholder","GITHUB_OAUTH_CLIENT_SECRET":"client-secret-placeholder","UI_DECIDER_LOGINS":"Alice, bob"}' ;;
                 *) echo "unknown secret" >&2; exit 1 ;;
               esac
@@ -110,6 +115,9 @@ class DeployTests(unittest.TestCase):
               exit 0
             fi
             if [ "${1:-}" = "exec" ]; then
+              if [ "${2:-}" = "-i" ]; then
+                { printf -- '--- %s\n' "$*"; cat; } >> "$DOCKER_STDIN_LOG"
+              fi
               printf '%s\n' "issues 4" "prs 1" "runs 2" "scores 3" "traces 5"
               exit 0
             fi
@@ -137,6 +145,7 @@ class DeployTests(unittest.TestCase):
             'TARBALL_FILE': str(self.tarball),
             'AWS_LOG': str(self.aws_log),
             'DOCKER_LOG': str(self.docker_log),
+            'DOCKER_STDIN_LOG': str(self.docker_stdin),
             'ROWCOUNT_DIR': str(self.tmp / 'rowcounts'),
             'OBS_BACKUP_DIR': str(self.tmp / 'host-backups'),
         })
@@ -210,7 +219,19 @@ class DeployTests(unittest.TestCase):
         ui_env = (root / 'secrets.ui.env').read_text()
         self.assertEqual(stat.S_IMODE((root / 'secrets.ui.env').stat().st_mode), 0o600)
         self.assertIn('GH_TOKEN=readonly-token-placeholder', ui_env)
-        self.assertIn('PG_PASSWORD=pg-password-placeholder', ui_env)
+        # Its own database role, never the stack credential (superuser, also Metabase's).
+        password_file = root / 'ui-db.password'
+        ui_password = password_file.read_text().strip()
+        self.assertEqual(stat.S_IMODE(password_file.stat().st_mode), 0o600)
+        self.assertRegex(ui_password, r'^[A-Za-z0-9_-]{32,}$')
+        self.assertIn('PG_USER=obs_ui\n', ui_env)
+        self.assertIn('PG_PASSWORD=%s\n' % ui_password, ui_env)
+        self.assertNotIn('pg-password-placeholder', ui_env)
+        self.assertNotIn('pguser', ui_env)
+        self.assertIn('PG_USER=pguser', hook_env)
+        self.assertIn('PG_PASSWORD=pg-password-placeholder', worker_env)
+        self.assertNotIn(ui_password, first.stdout + first.stderr + hook_env + worker_env)
+        self.assertIn('ui database role: postgres not running; skipped', first.stderr)
         self.assertIn('UI_PUBLIC_ORIGIN=https://board.placeholder.example', ui_env)
         self.assertNotIn('GITHUB_OAUTH_CLIENT_SECRET', ui_env)
         self.assertNotIn('GITHUB_WEBHOOK_SECRET', ui_env)
@@ -225,6 +246,9 @@ class DeployTests(unittest.TestCase):
         self._point(SHA_B)
         second = self._run(root)
         self.assertEqual(second.returncode, 0, second.stderr)
+        # The password is generated once and kept across deploys.
+        self.assertEqual(password_file.read_text().strip(), ui_password)
+        self.assertIn('PG_PASSWORD=%s\n' % ui_password, (root / 'secrets.ui.env').read_text())
         self.assertEqual(os.readlink(root / 'current'), 'releases/' + SHA_B)
         self.assertTrue((root / 'releases' / SHA_A).is_dir())
         self._point(SHA_A)
@@ -247,10 +271,46 @@ class DeployTests(unittest.TestCase):
         ui_env = (root / 'secrets.ui.env').read_text()
         self.assertIn('GITHUB_OAUTH_CLIENT_ID=client-id-placeholder', ui_env)
         self.assertIn('GITHUB_OAUTH_CLIENT_SECRET=client-secret-placeholder', ui_env)
-        self.assertIn('UI_DECIDER_LOGINS=Alice,bob', ui_env)
+        self.assertIn('UI_DECIDER_IDS=1001,1002', ui_env)
+        self.assertNotIn('UI_DECIDER_LOGINS', ui_env)
         self.assertNotIn('client-secret-placeholder', result.stdout + result.stderr)
         self.assertNotIn('client-secret-placeholder', (root / 'secrets.worker.env').read_text())
         self.assertNotIn('client-secret-placeholder', (root / 'secrets.hook.env').read_text())
+
+    def test_old_login_list_is_not_carried_over(self):
+        root = self.tmp / 'root-legacy'
+        self._config(root)
+        with open(root / 'config.env', 'a') as fh:
+            fh.write('GITHUB_OAUTH_SECRET_ID=relentless-obs/legacy-oauth\n')
+        (root / '.bootstrapped').write_text('ok\n')
+        self._point(SHA_A)
+        result = self._run(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ui_env = (root / 'secrets.ui.env').read_text()
+        self.assertNotIn('UI_DECIDER', ui_env)
+        self.assertIn('UI_DECIDER_LOGINS is no longer read', result.stderr)
+
+    def test_ui_role_gets_a_scram_verifier_not_the_password(self):
+        root = self.tmp / 'root-role'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        self._point(SHA_A)
+        env = self._env(root)
+        env['DOCKER_PS_ID'] = 'container'
+        result = subprocess.run(['bash', str(INFRA / 'deploy-pull.sh')], env=env, text=True, capture_output=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ui database role ok', result.stderr)
+        password = (root / 'ui-db.password').read_text().strip()
+        sent = self.docker_stdin.read_text()
+        self.assertIn('CREATE ROLE obs_ui NOLOGIN', sent)
+        self.assertRegex(sent, r"ALTER ROLE obs_ui WITH LOGIN PASSWORD 'SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+';")
+        self.assertNotIn(password, sent)
+        self.assertNotIn(password, result.stdout + result.stderr + self.docker_log.read_text())
+        docker = self.docker_log.read_text().splitlines()
+        role_at = max(i for i, line in enumerate(docker) if 'exec -i obs-postgres-1' in line and 'ON_ERROR_STOP=1 -q' in line)
+        up_at = max(i for i, line in enumerate(docker) if 'up -d --no-deps --force-recreate hook worker ui' in line)
+        self.assertLess(role_at, up_at)
 
     def test_bootstrap_does_not_delete_volumes(self):
         root = self.tmp / 'root-boot'

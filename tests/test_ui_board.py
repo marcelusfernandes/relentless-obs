@@ -25,6 +25,46 @@ class ColumnTests(unittest.TestCase):
         self.assertEqual(board.derive_column(['state:parked', 'state:done']), ('done', None))
 
 
+class ExactLabelTests(unittest.TestCase):
+    """QA A5: one label named `area,state:review` is one label, not `area` plus `state:review`."""
+
+    def row(self, **extra):
+        data = {'issue_number': 5, 'title': 't', 'state': 'open', 'labels': 'area,state:review', 'milestone_number': None,
+                'created_at': None, 'updated_at': None, 'closed_at': None}
+        data.update(extra)
+        return data
+
+    def test_labels_json_keeps_a_comma_label_whole(self):
+        for exact in (['area,state:review'], '["area,state:review"]'):
+            with self.subTest(exact=exact):
+                row = self.row(labels_json=exact)
+                self.assertEqual(board.row_labels(row), ['area,state:review'])
+                card = board.issue_card(REPO, row, None)
+                self.assertEqual((card['column'], card['anomaly']), ('none', 'missing-state'))
+                self.assertEqual(card['labels'], ['area,state:review'])
+
+    def test_rows_without_labels_json_fall_back_to_the_old_column(self):
+        for exact in (None, 'not json', '{"a":1}', 7):
+            with self.subTest(exact=exact):
+                self.assertEqual(board.row_labels(self.row(labels_json=exact)), ['area', 'state:review'])
+        self.assertEqual(board.row_labels(self.row()), ['area', 'state:review'])
+        self.assertEqual(board.row_labels(self.row(labels=None)), [])
+
+    def test_empty_labels_json_means_no_labels(self):
+        self.assertEqual(board.row_labels(self.row(labels_json=[])), [])
+
+    def test_board_and_panel_agree(self):
+        app, store, http = make_app()
+        store.issues[0]['labels'] = 'area,state:review'
+        store.issues[0]['labels_json'] = ['area,state:review']
+        http.issues[142]['labels'] = [{'name': 'area,state:review'}]
+        cookies, _csrf = sign_in(app)
+        card = [c for c in app.handle('GET', '/api/board', cookies).json()['issues'] if c['number'] == 142][0]
+        panel = app.handle('GET', '/api/issues/142', cookies).json()
+        self.assertEqual((card['column'], card['anomaly']), ('none', 'missing-state'))
+        self.assertEqual((panel['column'], panel['anomaly']), (card['column'], card['anomaly']))
+
+
 class ClosedIssueColumnTests(unittest.TestCase):
     """Contract section 4: a closed issue is always done, with no anomaly."""
 

@@ -16,7 +16,9 @@ ORIGIN = 'https://board.placeholder.example'
 READ_TOKEN = 'read-only-token-placeholder'
 CLIENT_ID = 'client-id-placeholder'
 CLIENT_SECRET = 'client-secret-placeholder'
-DECIDERS = ('Alice', 'bob')
+# Deciders are listed by numeric account id; the login is only shown.
+USER_IDS = {'alice': 1001, 'bob': 1002, 'mallory': 1003, 'relentless-cloud[bot]': 2001}
+DECIDERS = (1001, 1002)
 
 
 def user_token(login):
@@ -132,10 +134,14 @@ class FakeGitHubHTTP:
         self.timeline_pages = [timeline_json()]
         self.overrides = {}
         self.next_comment_id = 2240
+        self.expires_in = 28800          # what the token exchange reports; None leaves the field out
+        self.repo_denied = set()         # tokens that GET /repos/OWNER/REPO answers 404 for
+        self.repo_revoked = set()        # tokens that GET /repos/OWNER/REPO answers 401 for
+        self.repo_down = False           # GET /repos/OWNER/REPO answers 502
 
-    def add_user(self, login, kind='User'):
-        self.users[user_token(login)] = {'login': login, 'name': login.title(), 'type': kind,
-                                         'avatar_url': 'https://avatars.githubusercontent.com/u/9'}
+    def add_user(self, login, kind='User', user_id=None):
+        self.users[user_token(login)] = {'login': login, 'id': user_id or USER_IDS[login], 'name': login.title(),
+                                         'type': kind, 'avatar_url': 'https://avatars.githubusercontent.com/u/9'}
 
     def __call__(self, method, url, headers, body, timeout):
         call = {'method': method, 'url': url, 'headers': dict(headers),
@@ -152,11 +158,22 @@ class FakeGitHubHTTP:
             code = form['code'][0]
             if form['client_secret'][0] != CLIENT_SECRET or not code.startswith('code-'):
                 return 200, {}, json.dumps({'error': 'bad_verification_code'}).encode()
-            return 200, {}, json.dumps({'access_token': user_token(code[5:]), 'expires_in': 28800,
-                                        'token_type': 'bearer'}).encode()
+            answer = {'access_token': user_token(code[5:]), 'token_type': 'bearer'}
+            if self.expires_in is not None:
+                answer['expires_in'] = self.expires_in
+            return 200, {}, json.dumps(answer).encode()
         if method == 'GET' and path == '/user':
             user = self.users.get(auth.replace('Bearer ', ''))
             return (200, {}, json.dumps(user).encode()) if user else (401, {}, b'{}')
+        if method == 'GET' and path == '/repos/OWNER/REPO':
+            token = auth.replace('Bearer ', '')
+            if self.repo_down:
+                return 502, {}, b'{}'
+            if token in self.repo_revoked or token not in self.users:
+                return 401, {}, b'{}'
+            if token in self.repo_denied:
+                return 404, {}, b'{}'
+            return 200, {}, json.dumps({'full_name': 'OWNER/REPO', 'permissions': {'pull': True, 'push': True}}).encode()
         if method == 'DELETE' and path.startswith('/applications/'):
             return 204, {}, b''
         m = re.match(r'^/repos/OWNER/REPO/issues/(\d+)$', path)
@@ -202,7 +219,7 @@ def make_app(store=None, http=None, clock=None, keepalive_seconds=20, **config):
         http.add_user(login)
     http.add_user('relentless-cloud[bot]', kind='Bot')
     settings = dict(repo=REPO, read_token=READ_TOKEN, client_id=CLIENT_ID, client_secret=CLIENT_SECRET,
-                    deciders=DECIDERS + ('relentless-cloud[bot]',), public_origin=ORIGIN, done_window_days=30,
+                    deciders=DECIDERS + (USER_IDS['relentless-cloud[bot]'],), public_origin=ORIGIN, done_window_days=30,
                     web_dir='', max_streams=3)
     settings.update(config)
     cfg = Config(**settings)

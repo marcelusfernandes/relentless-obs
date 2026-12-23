@@ -7,7 +7,18 @@ HTTP server in `ui/server.py` only moves bytes.
 Order of checks for `api/*` and `auth/logout`:
 1. no valid session -> 401 (nothing else is evaluated, A1);
 2. `POST`: `Origin` must equal UI_PUBLIC_ORIGIN, then `X-CSRF-Token` must match -> else 403;
-3. the route.
+3. `api/*`: the access check (below) -> 401 when GitHub no longer confirms access;
+4. the route.
+
+Steps 1 and 2 also run in `preauthorize`, which the server calls before it reads a
+request body, so an anonymous or cross-site POST is refused unread.
+
+Who may sign in: GitHub's numeric account id must be in UI_DECIDER_IDS (a login can
+be renamed and then taken by someone else; the id cannot). The login is only shown.
+The user's own token must also read the target repo (`GET /repos/{repo}`), at
+sign-in and again every UI_ACCESS_RECHECK_SECONDS on api/* and on open event
+streams. A revoked token (401) or lost access ends the session at once; GitHub
+being down is tolerated for ACCESS_GRACE_SECONDS after the last confirmation.
 """
 import json
 import mimetypes
@@ -18,7 +29,8 @@ import time
 import urllib.parse
 
 from ui import board as boardmod
-from ui.github import GitHubError, NotFound, comment_item, person, timeline_item
+from ui.github import GitHubError, NotFound, account_id, comment_item, person, timeline_item
+from ui.sessions import session_life
 
 SESSION_COOKIE = '__Host-obs_board'
 STATE_COOKIE = '__Host-obs_oauth'
@@ -28,6 +40,10 @@ KEEPALIVE_SECONDS = 20
 ISSUE_PATH = re.compile(r'^/api/issues/([1-9][0-9]{0,9})$')
 COMMENT_PATH = re.compile(r'^/api/issues/([1-9][0-9]{0,9})/comments$')
 MAX_ISSUE_NUMBER = 2 ** 31 - 1
+ACCESS_RECHECK_SECONDS = 60
+ACCESS_GRACE_SECONDS = 300
+ACCESS_RETRY_SECONDS = 10
+DECIDER_ID = re.compile(r'^[1-9][0-9]{0,19}$')
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: https://avatars.githubusercontent.com; connect-src 'self'; font-src 'self'; "
@@ -118,23 +134,39 @@ def clear_cookie(name):
     return cookie(name, '', 0)
 
 
+def parse_decider_ids(values):
+    """Numeric GitHub account ids, or an empty set when any entry is not one (fail closed)."""
+    ids = set()
+    for value in values or ():
+        text = str(value).strip()
+        if not text:
+            continue
+        if isinstance(value, bool) or not DECIDER_ID.match(text):
+            return frozenset()
+        ids.add(int(text))
+    return frozenset(ids)
+
+
 class Config:
     def __init__(self, repo='', read_token='', client_id='', client_secret='', deciders=(), public_origin='',
-                 done_window_days=30, web_dir='', max_streams=50):
+                 done_window_days=30, web_dir='', max_streams=50, access_recheck_seconds=ACCESS_RECHECK_SECONDS,
+                 access_grace_seconds=ACCESS_GRACE_SECONDS):
         self.repo = repo
         self.read_token = read_token
         self.client_id = client_id
         self.client_secret = client_secret
-        self.deciders = frozenset(d.strip().lower() for d in deciders if d and d.strip())
+        self.deciders = parse_decider_ids(deciders)
         self.public_origin = public_origin.rstrip('/')
         self.done_window_days = done_window_days
         self.web_dir = web_dir
         self.max_streams = max_streams
+        self.access_recheck_seconds = access_recheck_seconds
+        self.access_grace_seconds = access_grace_seconds
 
     @classmethod
     def from_env(cls, env=None):
         env = os.environ if env is None else env
-        deciders = re.split(r'[\s,]+', env.get('UI_DECIDER_LOGINS', '') or '')
+        deciders = re.split(r'[\s,]+', env.get('UI_DECIDER_IDS', '') or '')
         web_dir = env.get('UI_WEB_DIR') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web', 'dist')
         try:
             days = int(env.get('UI_DONE_WINDOW_DAYS', '30'))
@@ -144,10 +176,15 @@ class Config:
             streams = int(env.get('UI_MAX_STREAMS', '50'))
         except ValueError:
             streams = 50
+        try:
+            recheck = int(env.get('UI_ACCESS_RECHECK_SECONDS', str(ACCESS_RECHECK_SECONDS)))
+        except ValueError:
+            recheck = ACCESS_RECHECK_SECONDS
         return cls(repo=env.get('GITHUB_REPO', ''), read_token=env.get('GH_TOKEN', ''),
                    client_id=env.get('GITHUB_OAUTH_CLIENT_ID', ''), client_secret=env.get('GITHUB_OAUTH_CLIENT_SECRET', ''),
                    deciders=deciders, public_origin=env.get('UI_PUBLIC_ORIGIN', ''),
-                   done_window_days=max(1, min(days, 365)), web_dir=web_dir, max_streams=max(1, streams))
+                   done_window_days=max(1, min(days, 365)), web_dir=web_dir, max_streams=max(1, streams),
+                   access_recheck_seconds=max(15, min(recheck, 240)))
 
     def missing(self):
         """Names of the settings still missing. Values are never reported."""
@@ -159,7 +196,7 @@ class Config:
             if not value:
                 names.append(name)
         if not self.deciders:
-            names.append('UI_DECIDER_LOGINS')
+            names.append('UI_DECIDER_IDS')
         if not re.match(r'^https://[A-Za-z0-9.-]+(:[0-9]+)?$', self.public_origin or ''):
             names.append('UI_PUBLIC_ORIGIN')
         return names
@@ -305,6 +342,8 @@ class App:
     def _callback(self, query, headers):
         clear_state = ('Set-Cookie', clear_cookie(STATE_COOKIE))
         refused = html_page(403, 'Sign-in refused', 'This board is open to the listed deciders only.', [clear_state])
+        unavailable = html_page(502, 'GitHub did not answer', 'Sign-in could not finish. Try again in a minute.',
+                                [clear_state])
         state = (query.get('state') or [''])[0]
         code = (query.get('code') or [''])[0]
         nonce = parse_cookies(get_header(headers, 'Cookie')).get(STATE_COOKIE, '')
@@ -313,30 +352,117 @@ class App:
         try:
             token, expires_in = self.github.exchange_code(code, self._redirect_uri())
         except GitHubError:
-            return html_page(502, 'GitHub did not answer', 'Sign-in could not finish. Try again in a minute.', [clear_state])
+            return unavailable
+        if session_life(expires_in, self.sessions.max_seconds) is None:
+            # Missing, invalid or too short: the GitHub App must issue expiring user tokens.
+            print('ui: sign-in refused; the token has no usable expiry', flush=True)
+            self.github.revoke(token)
+            return html_page(403, 'Sign-in refused',
+                             'The sign-in app must issue expiring user tokens. Ask the board operator.', [clear_state])
         try:
             user = self.github.current_user(token)
         except GitHubError:
             self.github.revoke(token)
-            return html_page(502, 'GitHub did not answer', 'Sign-in could not finish. Try again in a minute.', [clear_state])
-        login = str(user.get('login') or '')
-        if person(user)['isBot'] or login.lower() not in self.config.deciders:
-            print('ui: sign-in refused for a login outside the decider list', flush=True)
+            return unavailable
+        user_id = account_id(user)
+        if person(user)['isBot'] or user_id not in self.config.deciders:
+            print('ui: sign-in refused for an account outside the decider list', flush=True)
             self.github.revoke(token)
             return refused
-        raw = self.sessions.create(login, user.get('name') or None, user.get('avatar_url') or None, token, expires_in)
+        try:
+            access = self.github.repo_access(token)
+        except GitHubError:
+            self.github.revoke(token)
+            return unavailable
+        if access != 'ok':
+            print('ui: sign-in refused; the account cannot read the board repository', flush=True)
+            self.github.revoke(token)
+            return html_page(403, 'Sign-in refused', 'Your GitHub account cannot read the board repository.',
+                             [clear_state])
+        raw = self.sessions.create(user_id, str(user.get('login') or ''), user.get('name') or None,
+                                   user.get('avatar_url') or None, token, expires_in)
         session = self.sessions.get(raw)
         max_age = max(60, int(session.expires_at - self.sessions.clock()))
         return Response(302, b'', [('Location', self.config.public_origin + '/'), ('Cache-Control', 'no-store'),
                                    ('Set-Cookie', cookie(SESSION_COOKIE, raw, max_age)), clear_state])
 
     # ---- api/*
+    def preauthorize(self, method, path, headers=None):
+        """The checks that need no body, for the server to run before it reads one.
+
+        Returns the refusal (401, 403 or 503) for a POST to api/* or auth/logout
+        without a valid session, Origin and CSRF token, else None. `handle` runs the
+        same checks again, so a caller that skips this loses nothing but the early answer.
+        """
+        if method != 'POST':
+            return None
+        route = urllib.parse.urlsplit(path).path or '/'
+        if not (route == '/api' or route.startswith('/api/') or route == '/auth/logout'):
+            return None
+        if self.missing:
+            response = error(503, 'unavailable', 'The board service is not configured yet.')
+        else:
+            _raw, session = self._session(headers or {})
+            if session is None:
+                response = error(401, 'unauthorized')
+            elif not self._write_allowed(session, headers or {}):
+                response = error(403, 'forbidden', 'Missing or wrong CSRF token.')
+            else:
+                return None
+        response.headers.extend(SECURITY_HEADERS)
+        return response
+
+    @staticmethod
+    def accepts_body(method, path):
+        """Only a comment POST has a body worth reading; every other answer ignores it."""
+        return method == 'POST' and bool(COMMENT_PATH.match(urllib.parse.urlsplit(path).path or ''))
+
+    def _access(self, raw, session):
+        """None while GitHub confirms the session's access, else the answer to send.
+
+        Asks GitHub at most every `access_recheck_seconds` per session, one request at
+        a time. 'revoked' or 'denied' ends the session (401). When GitHub cannot
+        answer, the session keeps working until `access_grace_seconds` after the last
+        confirmation, then gets 503 until GitHub answers again.
+        """
+        cfg = self.config
+        now = self.sessions.clock()
+        in_grace = now - session.last_ok <= cfg.access_grace_seconds
+        if now - session.checked_at < cfg.access_recheck_seconds and in_grace:
+            return None
+        busy = error(503, 'github_unavailable', 'GitHub did not confirm your access. Try again in a minute.')
+        if not in_grace and now - session.checked_at < ACCESS_RETRY_SECONDS:
+            return busy
+        if not session.check_lock.acquire(blocking=False):
+            return None if in_grace else busy
+        try:
+            try:
+                verdict = self.github.repo_access(session.token)
+            except GitHubError:
+                session.checked_at = now
+                print('ui: access check could not reach GitHub', flush=True)
+                return None if in_grace else busy
+            session.checked_at = now
+            if verdict != 'ok':
+                self.sessions.drop(raw)
+                if verdict == 'denied':
+                    self.github.revoke(session.token)
+                print('ui: session ended; GitHub no longer confirms access (%s)' % verdict, flush=True)
+                return error(401, 'unauthorized', 'GitHub no longer confirms your access. Sign in again.')
+            session.last_ok = now
+            return None
+        finally:
+            session.check_lock.release()
+
     def _api(self, method, route, headers, body):
         raw, session = self._session(headers)
         if session is None:
             return error(401, 'unauthorized')
         if method == 'POST' and not self._write_allowed(session, headers):
             return error(403, 'forbidden', 'Missing or wrong CSRF token.')
+        refused = self._access(raw, session)
+        if refused is not None:
+            return refused
         if method == 'GET':
             if route == '/api/me':
                 return json_response(200, {'login': session.login, 'name': session.name, 'avatarUrl': session.avatar_url,
@@ -387,7 +513,8 @@ class App:
         yield sse_event(version)
         while True:
             result = self.broadcaster.wait(seq, self.keepalive_seconds)
-            if self.sessions.get(raw) is None:
+            session = self.sessions.get(raw)
+            if session is None or self._access(raw, session) is not None:
                 return
             if result is None:
                 yield b': keep-alive\n\n'

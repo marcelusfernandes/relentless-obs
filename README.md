@@ -21,15 +21,15 @@ A session is closed for the judge when its PR is merged or closed, or when no ob
 
 ## Secrets
 
-Values are never committed. On the host, `ingest/infra/render-env.sh` reads five Secrets Manager secrets by name (instance role) and writes three mode-`0600` files: `secrets.hook.env` (webhook secret and database), `secrets.worker.env` (database, read-only GitHub token, Langfuse, and judge settings) and `secrets.ui.env` (database, read-only GitHub token, board sign-in app and decider list).
+Values are never committed. On the host, `ingest/infra/render-env.sh` reads five Secrets Manager secrets by name (instance role) and writes three mode-`0600` files: `secrets.hook.env` (webhook secret and database), `secrets.worker.env` (database, read-only GitHub token, Langfuse, and judge settings) and `secrets.ui.env` (the board's own read-only database role `obs_ui`, read-only GitHub token, board sign-in app and decider list). The `obs_ui` password is not in Secrets Manager: `render-env.sh` generates it once on the host in `/opt/obs/ui-db.password` (mode `0600`).
 
 | Env name | JSON keys | What it is |
 |---|---|---|
-| `OBS_SECRET_ID` | `PG_USER`, `PG_PASSWORD`, `PG_DB` | Database role for the dashboard. |
+| `OBS_SECRET_ID` | `PG_USER`, `PG_PASSWORD`, `PG_DB` | Database role for the dashboard, hook and worker. The board `ui` never receives it. |
 | `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. The value is a secret name, not the keys. |
 | `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single target repo (read on Actions, Contents, Commit statuses, Issues, Metadata and Pull requests). Fine-grained tokens cannot hold `Checks`, so the ingest and scorer derive CI only from commit statuses and Actions workflow runs of the head SHA and never request check runs; a SHA with neither is stored as `unknown`. |
 | `GITHUB_WEBHOOK_SECRET_ID` | `GITHUB_WEBHOOK_SECRET` | HMAC secret for `X-Hub-Signature-256`. |
-| `GITHUB_OAUTH_SECRET_ID` | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `UI_DECIDER_LOGINS` | Board sign-in GitHub App (client id and secret only, no private key) and the comma-separated GitHub logins allowed in. Optional: when it is missing, hook and worker still deploy and the board answers 503. |
+| `GITHUB_OAUTH_SECRET_ID` | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `UI_DECIDER_IDS` | Board sign-in GitHub App (client id and secret only, no private key) and the comma-separated numeric GitHub account ids allowed in (`gh api users/<login> --jq .id`). A login is only displayed: it can be renamed and reused by someone else. The old `UI_DECIDER_LOGINS` key is ignored. Optional: when it is missing, hook and worker still deploy and the board answers 503. |
 
 `LANGFUSE_SECRET_ID` can name a secret that already exists, including a shared Langfuse secret. `ingest/infra/build-user-data.sh` copies that name from the environment into the host config. If it is unset, the default stays `relentless-obs/langfuse`.
 
@@ -120,13 +120,20 @@ Use an admin session for this step. Do not put that credential in Secrets Manage
 
 The board is served at `https://board.<HOST>` (a separate host name, so its cookies and origin never mix with Metabase). Caddy sends that host only to `ui:8090`; `/hooks/github` and Metabase are unchanged. Before the first deploy that should open it:
 
-1. Create a GitHub App for sign-in (a repo admin, from a browser): callback URL `https://board.<HOST>/auth/callback`; repository permissions Issues read and write, Metadata read; no webhook; "Expire user authorization tokens" on; install it on the target repo only. Generate a client secret. Do not create a private key for this host.
-2. Store `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` and `UI_DECIDER_LOGINS` in the secret named by `GITHUB_OAUTH_SECRET_ID` (default `relentless-obs/github-oauth`) and add its ARN to the instance role (see `iam-policy.example.json`).
-3. Publish a release as usual. The next pull restarts `ui` with the new env file.
+1. Create a GitHub App for sign-in (a repo admin, from a browser): callback URL `https://board.<HOST>/auth/callback`; repository permissions Issues read and write, Metadata read; no webhook; "Expire user authorization tokens" **on** (required: the board refuses a sign-in whose token has no expiry, and the session never outlives the token); install it on the target repo only. Generate a client secret. Do not create a private key for this host.
+2. Store `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` and `UI_DECIDER_IDS` (numeric account ids) in the secret named by `GITHUB_OAUTH_SECRET_ID` (default `relentless-obs/github-oauth`) and add its ARN to the instance role (see `iam-policy.example.json`).
+3. Keep `GH_TOKEN` a fine-grained, read-only token for the target repo only. The board reads issues with it, so anything else it can read is exposed to every decider.
+4. Publish a release as usual. The next pull creates or updates the `obs_ui` database role, then restarts `ui` with the new env file. Nobody creates the database user by hand.
 
-Sessions live in the `ui` process memory only; a restart signs everyone out. The user's GitHub token never reaches the browser or the disk. Comments are posted with the signed-in user's token; reads use the read-only `GH_TOKEN`.
+Who gets in. A sign-in is accepted only when the account id is in `UI_DECIDER_IDS`, the account is not a bot, and the person's own token can read the target repo. The board checks that repo access again with the person's token at most every 60 seconds while they use it. Revoking the app's authorization on GitHub, or removing the person from the repo, ends the session at the next check (401). If GitHub cannot be reached, the session keeps working for up to 5 minutes, then the board answers 503 until GitHub answers again. Expired sessions are removed every minute.
 
-Revert: point `current` back at the previous SHA (the board disappears with it), or remove the `GITHUB_OAUTH_SECRET_ID` secret values so `ui` answers 503. The new columns (`issues.milestone_number`, `issues.updated_at`) and tables (`milestones`, `board_signal`) are additive and can stay.
+Database role. `ui` connects as `obs_ui`: it can log in to the `obs` database and `SELECT` from `issues`, `prs`, `milestones`, `ingest_log` and `board_signal` only. It cannot write, cannot create objects in `public`, and cannot connect to the `metabase` database. The role is defined in `ingest/schema.py` and is applied by every schema migration (skipped when another transaction is applying it) and by `deploy-pull.sh` through `ingest/infra/ui_db_role.py`, which sends Postgres only a SCRAM verifier of the password. `tests/test_ui_db_role.py` proves this against a real Postgres 16.
+
+Limits. Caddy gives a client 10 seconds to send request headers. `ui` checks the session, `Origin` and CSRF token before it reads a request body, gives the body 15 seconds (408 after that), accepts at most `UI_MAX_CONNECTIONS` (default 128) connections at once and answers 503 with `Retry-After` beyond that. The host uses the defaults; `UI_ACCESS_RECHECK_SECONDS` (15 to 240) and `UI_MAX_CONNECTIONS` (8 to 1024) are `ui` environment settings for a local run.
+
+What is kept where. In memory only: sessions and each person's GitHub token (a restart signs everyone out; the token never reaches the browser or the disk). On disk, mode `0600`, readable only by root and the `ui` container: `/opt/obs/secrets.ui.env` (database role, `GH_TOKEN`, sign-in app, decider ids) and `/opt/obs/ui-db.password`. In logs: method, path without the query string, and status only; no code, state, token, cookie or account name. Comments are posted with the signed-in user's token; reads use the read-only `GH_TOKEN`.
+
+Revert: point `current` back at the previous SHA (the board disappears with it), or remove the `GITHUB_OAUTH_SECRET_ID` secret values so `ui` answers 503. The new columns (`issues.milestone_number`, `issues.updated_at`, `issues.labels_json`) and tables (`milestones`, `board_signal`) are additive and can stay; `labels_json` holds the exact label list, while `issues.labels` stays the comma-joined text Metabase reads. The `obs_ui` role can stay (nothing else uses it) or be dropped as the stack user: `REASSIGN OWNED BY obs_ui TO <stack user>; DROP OWNED BY obs_ui; DROP ROLE obs_ui;`, then delete `/opt/obs/ui-db.password`.
 
 ## Proving the acceptance criteria
 

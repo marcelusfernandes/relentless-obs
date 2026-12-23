@@ -68,14 +68,21 @@ class StaticTests(unittest.TestCase):
     def test_default_web_dir_is_ui_web_dist(self):
         config = appmod.Config.from_env({})
         self.assertTrue(config.web_dir.endswith(os.path.join('ui', 'web', 'dist')))
-        self.assertIn('UI_DECIDER_LOGINS', config.missing())
+        self.assertIn('UI_DECIDER_IDS', config.missing())
 
     def test_env_parsing(self):
         config = appmod.Config.from_env({
             'GITHUB_REPO': 'OWNER/REPO', 'GH_TOKEN': 't', 'GITHUB_OAUTH_CLIENT_ID': 'c', 'GITHUB_OAUTH_CLIENT_SECRET': 's',
-            'UI_DECIDER_LOGINS': 'Alice, bob\ncarol', 'UI_PUBLIC_ORIGIN': 'https://board.placeholder.example/'})
+            'UI_DECIDER_IDS': '1001, 1002\n583231', 'UI_PUBLIC_ORIGIN': 'https://board.placeholder.example/'})
         self.assertEqual(config.missing(), [])
-        self.assertEqual(config.deciders, frozenset({'alice', 'bob', 'carol'}))
+        self.assertEqual(config.deciders, frozenset({1001, 1002, 583231}))
+        # A login where an id belongs, or any other bad entry, empties the list (fail closed).
+        for bad_ids in ('1001,alice', '1001,-5', '0', '1001,1.5', 'alice'):
+            cfg = appmod.Config.from_env({'UI_DECIDER_IDS': bad_ids})
+            self.assertEqual(cfg.deciders, frozenset(), bad_ids)
+            self.assertIn('UI_DECIDER_IDS', cfg.missing())
+        # The old setting is not read any more.
+        self.assertIn('UI_DECIDER_IDS', appmod.Config.from_env({'UI_DECIDER_LOGINS': 'alice'}).missing())
         self.assertEqual(config.public_origin, 'https://board.placeholder.example')
         bad = appmod.Config.from_env({'UI_PUBLIC_ORIGIN': 'http://board.placeholder.example'})
         self.assertIn('UI_PUBLIC_ORIGIN', bad.missing())

@@ -89,6 +89,9 @@ services:
     # Caddy reaches it as ui:8090 for https://board.<HOST>. The front is the
     # prebuilt ui/web/dist inside the release tree. Users' GitHub tokens stay in
     # this process's memory only, so the container needs no writable volume.
+    # secrets.ui.env signs it in to Postgres as obs_ui (SELECT on the board tables
+    # only, read-only transactions, no access to the metabase database), never as
+    # the stack role above that postgres and metabase use. See ui_db_role.py.
     image: obs-runtime:local
     restart: unless-stopped
     env_file:

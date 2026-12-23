@@ -194,6 +194,37 @@ row_counts() {
   fi
 }
 
+# The board ui signs in to Postgres as obs_ui (SELECT on the board tables only),
+# not as the stack role. Creates or updates that role and sets its password from
+# $ROOT/ui-db.password (written by render-env.sh). Only the SCRAM verifier goes to
+# psql. A failure is logged and does not stop the deploy: the ui then answers 503
+# on api/* until the next deploy fixes the role.
+ui_db_role() {
+  local script="$ROOT/current/ingest/infra/ui_db_role.py"
+  local pwfile="${OBS_UI_DB_PASSWORD_FILE:-$ROOT/ui-db.password}"
+  local i
+  if ! postgres_running; then
+    log "ui database role: postgres not running; skipped"
+    return 0
+  fi
+  if [ ! -f "$script" ] || [ ! -s "$pwfile" ]; then
+    log "ui database role: script or password file missing; skipped"
+    return 0
+  fi
+  for i in $(seq 1 30); do
+    if docker exec obs-postgres-1 sh -c 'pg_isready -q -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
+  if python3 -I "$script" --password-file "$pwfile" \
+      | docker exec -i obs-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q' >/dev/null 2>&1; then
+    log "ui database role ok"
+  else
+    log "ui database role failed; the ui cannot read the database until it is applied"
+  fi
+}
+
 sync_units() {
   local src="${1:-$ROOT/current/ingest/infra}"
   install -d "$ROOT/bin"
@@ -226,6 +257,7 @@ apply_bootstrap() {
   # First apply may recreate the postgres container to drop the published port.
   # The named volume pgdata is not removed. There is no `down` and no `-v`.
   compose up -d
+  ui_db_role
   row_counts after-bootstrap
   touch "$ROOT/.bootstrapped"
   log "bootstrap complete; later deploys restart only hook, worker and ui"
@@ -238,6 +270,7 @@ apply_release() {
   bash "$ROOT/bin/render-env.sh"
   write_compose_dotenv
   compose build hook
+  ui_db_role
   compose up -d --no-deps --force-recreate hook worker ui
   row_counts after-apply
   if [ "$caddy_status" = "changed" ]; then

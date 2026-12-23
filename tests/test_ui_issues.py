@@ -58,11 +58,17 @@ class PanelTests(unittest.TestCase):
 
     def test_reads_use_the_read_only_token(self):
         self.get()
-        reads = [c for c in self.http.calls if '/repos/' in c['url']]
+        reads = [c for c in self.http.calls if '/repos/OWNER/REPO/' in c['url']]
         self.assertTrue(reads)
         for call in reads:
             self.assertEqual(call['method'], 'GET')
             self.assertEqual(call['headers']['Authorization'], 'Bearer ' + READ_TOKEN)
+        # The only call with the person's token is the access check on the repo itself.
+        checks = [c for c in self.http.calls if c['url'].endswith('/repos/OWNER/REPO')]
+        self.assertTrue(checks)
+        for call in checks:
+            self.assertEqual(call['method'], 'GET')
+            self.assertNotEqual(call['headers']['Authorization'], 'Bearer ' + READ_TOKEN)
 
     def test_truncated_timeline(self):
         self.http.timeline_pages = [timeline_json()] * 3

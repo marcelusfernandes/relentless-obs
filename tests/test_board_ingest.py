@@ -20,6 +20,35 @@ class MigrationTests(unittest.TestCase):
         self.assertIn('ALTER TABLE IF EXISTS issues ADD COLUMN IF NOT EXISTS updated_at timestamptz', EXTRA_SCHEMA)
         self.assertIn('CREATE TABLE IF NOT EXISTS milestones', EXTRA_SCHEMA)
         self.assertIn('CREATE TABLE IF NOT EXISTS board_signal', EXTRA_SCHEMA)
+        # QA A5: the exact label list, next to the unchanged comma-joined `labels` (Metabase).
+        self.assertIn('ALTER TABLE IF EXISTS issues ADD COLUMN IF NOT EXISTS labels_json jsonb', EXTRA_SCHEMA)
+
+    def test_ingest_writes_both_label_columns(self):
+        import pathlib
+        source = (pathlib.Path(__file__).resolve().parents[1] / 'ingest' / 'ingest.py').read_text()
+        self.assertIn("'labels', 'labels_json', 'milestone_number'", source)
+        self.assertIn("','.join(board_signal.issue_label_names(i)), board_signal.issue_label_names(i)", source)
+
+    def test_label_names_keep_a_comma_inside_one_label(self):
+        issue = {'labels': [{'name': 'area,state:review'}, {'name': 'type:fix'}, {'name': ''}, 'junk', {}]}
+        self.assertEqual(board_signal.issue_label_names(issue), ['area,state:review', 'type:fix'])
+        self.assertEqual(board_signal.issue_label_names({}), [])
+        self.assertEqual(board_signal.issue_label_names({'labels': None}), [])
+        # The old column is unchanged: the same comma-joined text as before.
+        self.assertEqual(','.join(board_signal.issue_label_names(issue)), 'area,state:review,type:fix')
+
+    def test_ui_role_block_runs_with_the_migration(self):
+        cur = RecordingCursor()
+        apply_extra_schema(cur)
+        role = cur.sql[-1]
+        self.assertTrue(role.startswith('DO $obs_ui$'))
+        self.assertIn('CREATE ROLE obs_ui NOLOGIN', role)
+        self.assertIn('pg_try_advisory_xact_lock', role)  # services never wait on it
+        self.assertNotIn('LOGIN PASSWORD', role)
+        for table in ('issues', 'prs', 'milestones', 'ingest_log', 'board_signal'):
+            self.assertIn("'%s'" % table, role)
+        for table in ('runs', 'scores', 'traces', 'refresh_requests', 'judge_applied'):
+            self.assertNotIn("'%s'" % table, role)
 
     def test_migration_never_drops_or_retypes(self):
         """The Metabase cards read issues and prs: only additions are allowed."""
@@ -33,6 +62,13 @@ class MigrationTests(unittest.TestCase):
                 self.assertIn('IF NOT EXISTS', body.upper())
             if body.upper().startswith('ALTER TABLE'):
                 self.assertIn('IF NOT EXISTS', body.upper())
+
+    def test_every_split_statement_is_real_sql(self):
+        """apply_extra_schema splits on ';': a ';' inside a comment would send an empty query."""
+        for stmt in [s.strip() for s in EXTRA_SCHEMA.split(';') if s.strip()]:
+            body = re.sub(r'--[^\n]*(\n|$)', '', stmt).strip()
+            self.assertTrue(body, stmt[:80])
+            self.assertRegex(body.upper(), r'^(CREATE|ALTER)\b', stmt[:80])
 
     def test_apply_twice_runs_the_same_statements(self):
         first, second = RecordingCursor(), RecordingCursor()

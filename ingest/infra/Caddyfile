@@ -1,3 +1,14 @@
+# Global options. A client gets 10 s to send its request headers (slowloris).
+# No body or write timeout here: api/events is a long-lived stream. The ui
+# service limits body read time and concurrent connections itself.
+{
+	servers {
+		timeouts {
+			read_header 10s
+		}
+	}
+}
+
 # Public listener. HOST is the Elastic IP's stable sslip.io name (set at deploy time).
 # Only 80/443 are published. /hooks/github is the only path forwarded to the hook.
 {$HOST} {

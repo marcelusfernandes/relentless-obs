@@ -5,6 +5,12 @@ to disk, to the database or to a log. A restart of the `ui` container ends every
 session, and deciders sign in again. Cookies carry 32 random bytes; the server
 keys its maps by the sha256 of the cookie, so a memory dump of the maps alone
 does not give a usable cookie.
+
+A session never outlives its GitHub token: the token must come with an expiry
+(`expires_in`), and the session ends TOKEN_MARGIN_SECONDS before it. A token
+without a usable expiry is refused (`session_life` returns None). `sweep()`
+removes ended sessions and states; the server runs it every minute, so an idle
+session does not stay in memory until the next sign-in.
 """
 import hashlib
 import hmac
@@ -16,26 +22,54 @@ SESSION_MAX_SECONDS = 8 * 3600
 STATE_SECONDS = 600
 MAX_SESSIONS = 200
 MAX_STATES = 500
+TOKEN_MARGIN_SECONDS = 300   # a session ends this long before its GitHub token
+MIN_SESSION_SECONDS = 600    # a token that leaves less than this is refused
+SWEEP_SECONDS = 60
 
 
 def _key(raw):
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
-class Session:
-    __slots__ = ('login', 'name', 'avatar_url', 'token', 'csrf', 'expires_at')
+def session_life(expires_in, max_seconds=SESSION_MAX_SECONDS):
+    """Seconds a session may last for a token that expires in `expires_in`, or None to refuse.
 
-    def __init__(self, login, name, avatar_url, token, csrf, expires_at):
+    Missing, non-integer, zero, negative or too short (under MIN_SESSION_SECONDS
+    once the margin is taken) is refused: the old rule turned those into an
+    8-hour or a 60-second session.
+    """
+    if isinstance(expires_in, bool) or not isinstance(expires_in, int):
+        return None
+    life = expires_in - TOKEN_MARGIN_SECONDS
+    if life < MIN_SESSION_SECONDS:
+        return None
+    return min(max_seconds, life)
+
+
+class Session:
+    """`user_id` (GitHub's numeric account id) is what authorizes; `login` is shown only.
+
+    `checked_at` is when GitHub last answered the access check, `last_ok` when it
+    last confirmed access. `check_lock` keeps one access check per session at a time.
+    """
+    __slots__ = ('user_id', 'login', 'name', 'avatar_url', 'token', 'csrf', 'expires_at', 'checked_at', 'last_ok',
+                 'check_lock')
+
+    def __init__(self, user_id, login, name, avatar_url, token, csrf, expires_at, checked_at):
+        self.user_id = user_id
         self.login = login
         self.name = name
         self.avatar_url = avatar_url
         self.token = token
         self.csrf = csrf
         self.expires_at = expires_at
+        self.checked_at = checked_at
+        self.last_ok = checked_at
+        self.check_lock = threading.Lock()
 
     def __repr__(self):
         # Never print the token.
-        return 'Session(login=%r)' % self.login
+        return 'Session(user_id=%r)' % self.user_id
 
     def csrf_ok(self, presented):
         return bool(presented) and hmac.compare_digest(self.csrf.encode('utf-8'), presented.encode('utf-8'))
@@ -77,14 +111,18 @@ class SessionStore:
         return hmac.compare_digest(nonce_key, _key(nonce))
 
     # ---- sessions
-    def create(self, login, name, avatar_url, token, expires_in=None):
-        """Return the raw cookie value."""
+    def create(self, user_id, login, name, avatar_url, token, expires_in):
+        """Return the raw cookie value. Raises ValueError for a token expiry `session_life` refuses.
+
+        The caller has just confirmed the account and its access to the repo, so
+        that counts as the first access check.
+        """
+        life = session_life(expires_in, self.max_seconds)
+        if life is None:
+            raise ValueError('token expiry refused')
         now = self.clock()
-        life = self.max_seconds
-        if expires_in:
-            life = max(60, min(life, int(expires_in) - 60))
         raw = secrets.token_urlsafe(32)
-        session = Session(login, name, avatar_url, token, secrets.token_urlsafe(32), now + life)
+        session = Session(user_id, login, name, avatar_url, token, secrets.token_urlsafe(32), now + life, now)
         with self._lock:
             self._purge(now)
             if len(self._sessions) >= MAX_SESSIONS:
@@ -116,6 +154,22 @@ class SessionStore:
     def count(self):
         with self._lock:
             return len(self._sessions)
+
+    def sweep(self):
+        """Remove ended sessions and states now. Returns how many sessions went."""
+        now = self.clock()
+        with self._lock:
+            before = len(self._sessions)
+            self._purge(now)
+            return before - len(self._sessions)
+
+    def sweep_forever(self, interval=SWEEP_SECONDS, stop=None, sleep=time.sleep):  # pragma: no cover - thread loop
+        while not (stop and stop.is_set()):
+            sleep(interval)
+            try:
+                self.sweep()
+            except Exception as err:  # noqa: BLE001 - keep sweeping; log the class only
+                print('ui: session sweep error (%s)' % type(err).__name__, flush=True)
 
     def _purge(self, now):
         for key in [k for k, s in self._sessions.items() if now >= s.expires_at]:
