@@ -9,7 +9,8 @@
         "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:OBS_STACK_SECRET-SUFFIX",
         "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:LANGFUSE_SECRET-SUFFIX",
         "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:GITHUB_READONLY_TOKEN-SUFFIX",
-        "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:GITHUB_WEBHOOK_SECRET-SUFFIX"
+        "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:GITHUB_WEBHOOK_SECRET-SUFFIX",
+        "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:GITHUB_OAUTH_SECRET-SUFFIX"
       ]
     },
     {

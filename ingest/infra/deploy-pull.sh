@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read s3://$OBS_RELEASE_BUCKET/$OBS_RELEASE_PREFIX/current, verify the bundle,
-# swap /opt/obs/current, and restart only the hook and worker.
+# swap /opt/obs/current, and restart only the hook, the worker and the board ui.
 # The one-time bootstrap (no /opt/obs/.bootstrapped) dumps Postgres first, then
 # starts the stack. It never runs `docker compose down` and never deletes volumes.
 set -eEuo pipefail
@@ -228,7 +228,7 @@ apply_bootstrap() {
   compose up -d
   row_counts after-bootstrap
   touch "$ROOT/.bootstrapped"
-  log "bootstrap complete; later deploys restart only hook and worker"
+  log "bootstrap complete; later deploys restart only hook, worker and ui"
 }
 
 apply_release() {
@@ -238,7 +238,7 @@ apply_release() {
   bash "$ROOT/bin/render-env.sh"
   write_compose_dotenv
   compose build hook
-  compose up -d --no-deps --force-recreate hook worker
+  compose up -d --no-deps --force-recreate hook worker ui
   row_counts after-apply
   if [ "$caddy_status" = "changed" ]; then
     log "caddy config changed; reloading"

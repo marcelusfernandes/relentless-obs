@@ -39,6 +39,7 @@ OBS_SECRET_ID=relentless-obs/stack
 LANGFUSE_SECRET_ID=relentless-obs/langfuse
 GITHUB_TOKEN_SECRET_ID=relentless-obs/github-readonly
 GITHUB_WEBHOOK_SECRET_ID=relentless-obs/github-webhook
+GITHUB_OAUTH_SECRET_ID=relentless-obs/github-oauth
 GITHUB_REPO=OWNER/REPO
 JUDGE_MODEL=PROVIDER/MODEL_ID
 CFG

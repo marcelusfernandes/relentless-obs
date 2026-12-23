@@ -51,6 +51,31 @@ ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT
 ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS next_retry_at timestamptz;
 ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'applied';
 ALTER TABLE judge_applied ADD COLUMN IF NOT EXISTS error text;
+
+-- Board UI. New columns only, so the Metabase cards over `issues` keep working.
+-- IF EXISTS: on a fresh volume ingest.py creates `issues` first and applies this again.
+ALTER TABLE IF EXISTS issues ADD COLUMN IF NOT EXISTS milestone_number int;
+ALTER TABLE IF EXISTS issues ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS milestones (
+  repo text NOT NULL,
+  milestone_number int NOT NULL,
+  title text,
+  description text,
+  state text,
+  due_on timestamptz,
+  open_issues int,
+  closed_issues int,
+  url text,
+  updated_at timestamptz,
+  PRIMARY KEY (repo, milestone_number)
+);
+
+CREATE TABLE IF NOT EXISTS board_signal (
+  repo text PRIMARY KEY,
+  fingerprint text NOT NULL,
+  changed_at timestamptz NOT NULL DEFAULT now()
+);
 """
 
 

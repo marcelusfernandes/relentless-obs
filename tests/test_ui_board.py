@@ -1,0 +1,107 @@
+"""Board UI: column derivation, board payload, version and ETag (contract section 4)."""
+import datetime
+import unittest
+
+from ui import board
+from ui_fakes import REPO, make_app, sign_in, utc
+
+
+class ColumnTests(unittest.TestCase):
+    def test_exactly_one_state_label_gives_its_column(self):
+        for column in board.COLUMNS:
+            with self.subTest(column=column):
+                self.assertEqual(board.derive_column(['type:fix', 'state:' + column]), (column, None))
+
+    def test_zero_state_labels_is_none_missing_state(self):
+        self.assertEqual(board.derive_column([]), ('none', 'missing-state'))
+        self.assertEqual(board.derive_column(['type:fix', 'review:approved']), ('none', 'missing-state'))
+
+    def test_two_state_labels_is_none_multiple_states(self):
+        self.assertEqual(board.derive_column(['state:todo', 'state:review']), ('none', 'multiple-states'))
+        self.assertEqual(board.derive_column(['state:todo', 'state:review', 'state:done']), ('none', 'multiple-states'))
+
+    def test_unknown_state_value_does_not_count(self):
+        self.assertEqual(board.derive_column(['state:parked']), ('none', 'missing-state'))
+        self.assertEqual(board.derive_column(['state:parked', 'state:done']), ('done', None))
+
+
+class PayloadTests(unittest.TestCase):
+    def setUp(self):
+        self.app, self.store, self.http = make_app()
+        self.cookies, _csrf = sign_in(self.app)
+
+    def get(self, headers=None):
+        return self.app.handle('GET', '/api/board', dict(self.cookies, **(headers or {})))
+
+    def test_board_shape(self):
+        response = self.get()
+        self.assertEqual(response.status, 200)
+        body = response.json()
+        self.assertEqual(list(body), ['repo', 'version', 'generatedAt', 'lastIngestAt', 'doneWindowDays', 'milestones', 'issues'])
+        self.assertEqual(body['repo'], REPO)
+        self.assertEqual(body['lastIngestAt'], '2026-12-23T22:09:41Z')
+        self.assertEqual(body['doneWindowDays'], 30)
+        self.assertEqual(body['milestones'][0], {
+            'number': 3, 'title': 'Phase 1', 'description': 'Exit criterion', 'state': 'open', 'dueOn': None,
+            'openIssues': 4, 'closedIssues': 9, 'url': 'https://github.com/OWNER/REPO/milestone/3'})
+        epic, card = body['issues']
+        self.assertEqual(card, {
+            'number': 142, 'title': 'Reject an expired lease', 'url': 'https://github.com/OWNER/REPO/issues/142',
+            'state': 'open', 'column': 'review', 'anomaly': None,
+            'labels': ['state:review', 'review:approved', 'merge:human', 'type:fix'], 'isEpic': False, 'milestone': 3,
+            'pr': {'number': 151, 'state': 'open', 'ci': 'success', 'url': 'https://github.com/OWNER/REPO/pull/151'},
+            'createdAt': '2026-12-20T14:02:11Z', 'updatedAt': '2026-12-23T21:58:30Z'})
+        self.assertTrue(epic['isEpic'])
+        self.assertEqual((epic['column'], epic['anomaly']), ('none', 'missing-state'))
+        self.assertIsNone(epic['pr'])
+        self.assertIsNone(epic['milestone'])
+        self.assertEqual(response.header('ETag'), '"%s"' % body['version'])
+
+    def test_pr_state_and_ci_mapping(self):
+        cases = [({'merged': True, 'state': 'merged', 'ci_status': 'failing'}, ('merged', 'failure')),
+                 ({'merged': False, 'state': 'closed', 'ci_status': 'pending'}, ('closed', 'pending')),
+                 ({'merged': False, 'state': 'open', 'ci_status': None}, ('open', 'unknown'))]
+        for row, expected in cases:
+            with self.subTest(row=row):
+                view = board.pr_view(dict({'pr_number': 1, 'url': 'u'}, **row))
+                self.assertEqual((view['state'], view['ci']), expected)
+
+    def test_version_ignores_generated_at_and_follows_data(self):
+        first = board.build_board(REPO, self.store.board_data(REPO, 30), 30, now=utc(2026, 12, 23, 22, 0))
+        again = board.build_board(REPO, self.store.board_data(REPO, 30), 30, now=utc(2026, 12, 23, 23, 0))
+        self.assertNotEqual(first['generatedAt'], again['generatedAt'])
+        self.assertEqual(first['version'], again['version'])
+        self.store.issues[0]['labels'] = 'state:done'
+        moved = board.build_board(REPO, self.store.board_data(REPO, 30), 30)
+        self.assertNotEqual(moved['version'], first['version'])
+
+    def test_etag_304_when_version_is_current(self):
+        version = self.get().json()['version']
+        for header in ('"%s"' % version, 'W/"%s"' % version, '"stale", "%s"' % version):
+            with self.subTest(header=header):
+                response = self.get({'If-None-Match': header})
+                self.assertEqual(response.status, 304)
+                self.assertEqual(response.body, b'')
+                self.assertEqual(response.header('ETag'), '"%s"' % version)
+
+    def test_etag_200_after_a_change(self):
+        version = self.get().json()['version']
+        self.store.issues[0]['labels'] = 'state:blocked'
+        response = self.get({'If-None-Match': '"%s"' % version})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.json()['issues'][1]['column'], 'blocked')
+
+    def test_database_down_is_503(self):
+        self.store.down = True
+        response = self.get()
+        self.assertEqual(response.status, 503)
+        self.assertEqual(response.json()['error'], 'unavailable')
+
+    def test_iso_accepts_naive_and_strings(self):
+        self.assertEqual(board.iso(datetime.datetime(2026, 1, 2, 3, 4, 5)), '2026-01-02T03:04:05Z')
+        self.assertEqual(board.iso('2026-01-02T03:04:05+00:00'), '2026-01-02T03:04:05Z')
+        self.assertIsNone(board.iso(None))
+
+
+if __name__ == '__main__':
+    unittest.main()

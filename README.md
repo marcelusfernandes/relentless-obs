@@ -13,13 +13,15 @@ The ingest runs on the same EC2 host as Postgres, Metabase and Caddy. GitHub del
 - Deterministic scorer (no model tokens). The fingerprint includes `growth_key(session, last observation timestamp, observation count)`, so a live session is recomputed when it grows.
 - `scorer/eligibility.py` – call contract for both paths. `scorer/judge_runner.py` is the only code that can spend judge tokens, and only for a closed session whose `(session_id, sha256 of the judge prompt, JUDGE_MODEL)` key is not already stored. The score is written after the model returns. The judge grades the session's `apply_review_verdict` tool call (found by observation name), with the PR title/state and trace context; a session that never called it is skipped without a model call and does not count against `JUDGE_MAX_CALLS`. `JUDGE_ENABLED` defaults to false, so the first deploy does not call the model.
 - `scorer/setup_reviewer_judge.py` – one-time Langfuse evaluator setup. Requires `JUDGE_MODEL` or `--model`.
+- `ui/` – board UI service (`python -m ui.server`, stdlib HTTP like the hook). GitHub sign-in limited to a decider list, the board from Postgres, live updates over SSE, the issue panel and comments through GitHub. It serves the prebuilt front from `ui/web/dist`. API contract: `docs/board-ui/api-contract.md`.
+- `ingest/board_signal.py` – milestones and the change signal (`board_signal` row plus `NOTIFY obs_board`) the ingest writes after a run that changed issues, PRs or milestones.
 - `ingest/infra/` – Compose, Caddy, the S3 puller, cloud-init, backup and IAM examples.
 
 A session is closed for the judge when its PR is merged or closed, or when no observation has arrived for 10 minutes (`JUDGE_IDLE_SECONDS`). Deterministic scores do not wait for that.
 
 ## Secrets
 
-Values are never committed. On the host, `ingest/infra/render-env.sh` reads four Secrets Manager secrets by name (instance role) and writes two mode-`0600` files: `secrets.hook.env` (webhook secret and database) and `secrets.worker.env` (database, read-only GitHub token, Langfuse, and judge settings).
+Values are never committed. On the host, `ingest/infra/render-env.sh` reads five Secrets Manager secrets by name (instance role) and writes three mode-`0600` files: `secrets.hook.env` (webhook secret and database), `secrets.worker.env` (database, read-only GitHub token, Langfuse, and judge settings) and `secrets.ui.env` (database, read-only GitHub token, board sign-in app and decider list).
 
 | Env name | JSON keys | What it is |
 |---|---|---|
@@ -27,6 +29,7 @@ Values are never committed. On the host, `ingest/infra/render-env.sh` reads four
 | `LANGFUSE_SECRET_ID` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Langfuse project keys. Optional `OPENROUTER_API_KEY`. The value is a secret name, not the keys. |
 | `GITHUB_TOKEN_SECRET_ID` | `GH_TOKEN` | Fine-grained **read-only** token for the single target repo (read on Actions, Contents, Commit statuses, Issues, Metadata and Pull requests). Fine-grained tokens cannot hold `Checks`, so the ingest and scorer derive CI only from commit statuses and Actions workflow runs of the head SHA and never request check runs; a SHA with neither is stored as `unknown`. |
 | `GITHUB_WEBHOOK_SECRET_ID` | `GITHUB_WEBHOOK_SECRET` | HMAC secret for `X-Hub-Signature-256`. |
+| `GITHUB_OAUTH_SECRET_ID` | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `UI_DECIDER_LOGINS` | Board sign-in GitHub App (client id and secret only, no private key) and the comma-separated GitHub logins allowed in. Optional: when it is missing, hook and worker still deploy and the board answers 503. |
 
 `LANGFUSE_SECRET_ID` can name a secret that already exists, including a shared Langfuse secret. `ingest/infra/build-user-data.sh` copies that name from the environment into the host config. If it is unset, the default stays `relentless-obs/langfuse`.
 
@@ -36,7 +39,7 @@ See `.env.example` for every variable. Placeholders only.
 
 ## Deploy
 
-Releases are git archives of a reviewed `main` SHA. A timer on the host reads `s3://RELEASE_BUCKET/RELEASE_PREFIX/current` every 2 minutes. The object is `{"sha":"<40 hex>","sha256":"<64 hex>"}`. When `sha` changes, the timer downloads `releases/<sha>.tar.gz`, refuses the install if the sha256 does not match, unpacks to `/opt/obs/releases/<sha>`, and atomically points `/opt/obs/current` at it. It restarts only the `hook` and `worker` containers, and reloads Caddy only when `Caddyfile` changed. It keeps the previous unpacked tree so pointing `current` back at the old SHA rolls back. It never runs `docker compose down` and never passes `--volumes`.
+Releases are git archives of a reviewed `main` SHA. A timer on the host reads `s3://RELEASE_BUCKET/RELEASE_PREFIX/current` every 2 minutes. The object is `{"sha":"<40 hex>","sha256":"<64 hex>"}`. When `sha` changes, the timer downloads `releases/<sha>.tar.gz`, refuses the install if the sha256 does not match, unpacks to `/opt/obs/releases/<sha>`, and atomically points `/opt/obs/current` at it. It restarts only the `hook`, `worker` and `ui` containers, and reloads Caddy only when `Caddyfile` changed. It keeps the previous unpacked tree so pointing `current` back at the old SHA rolls back. It never runs `docker compose down` and never passes `--volumes`.
 
 The compose project name is `obs` and the database volume is `pgdata` (`obs_pgdata`). Do not rename either.
 
@@ -51,7 +54,7 @@ Accepted deviation: the instance role also has `s3:PutObject` on `backups/*` onl
 
 ### 1. Publish a bundle
 
-The bundle an operator uploads is the CI artifact built on push to `main` for that exact SHA (`release-bundle` job, artifact `obs-release`, kept 30 days). Do not pack a tree on a laptop. Pull requests only check that `pack-release.sh` reproduces its own sha256; they do not publish.
+The bundle an operator uploads is the CI artifact built on push to `main` for that exact SHA (`release-bundle` job, artifact `obs-release`, kept 30 days). Do not pack a tree on a laptop. Pull requests only check that `pack-release.sh` reproduces its own sha256; they do not publish. Once `ui/web/package-lock.json` is committed, CI runs `npm ci`, `npm run typecheck` and `npm run build` in `ui/web` before packing, and `pack-release.sh` appends `ui/web/dist` to the archive (fixed owner, mode, order and mtime, so the bytes are reproducible). If `ui/web/package.json` is tracked and the build is missing, packing fails.
 
 ```bash
 SHA=<40 hex of the main commit>
@@ -64,7 +67,7 @@ aws s3 cp "dist/obs-${SHA}.tar.gz" "s3://RELEASE_BUCKET/RELEASE_PREFIX/releases/
 aws s3 cp dist/current "s3://RELEASE_BUCKET/RELEASE_PREFIX/current"
 ```
 
-Every redeploy, including a hotfix, uses this same path: the `obs-release` artifact of the successful push run for that main SHA, fetched with `gh run download` and checked with `sha256sum -c` before upload. Never upload a tree packed on the host, a laptop or any other machine. A redeploy needs no stop/start: the timer restarts `hook` and `worker` and reloads Caddy when `Caddyfile` changed.
+Every redeploy, including a hotfix, uses this same path: the `obs-release` artifact of the successful push run for that main SHA, fetched with `gh run download` and checked with `sha256sum -c` before upload. Never upload a tree packed on the host, a laptop or any other machine. A redeploy needs no stop/start: the timer restarts `hook`, `worker` and `ui` and reloads Caddy when `Caddyfile` changed.
 
 Rollback is the same download-and-upload for the previous main SHA. Leave the old tarball in `releases/`. The host keeps the last three applied trees.
 
@@ -97,7 +100,7 @@ Cloud-init caches user-data on the root volume. If this host has already booted,
 
 That procedure does not replace the instance and does not replace the volume.
 
-The first pull on a host that does not yet have `/opt/obs/.bootstrapped` runs `pg_dump` and uploads `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/pre-bootstrap-<stamp>.sql.gz` **before** it starts compose. If Postgres is already running and the upload fails, the script exits and does not recreate containers. Later deploys only restart `hook` and `worker`. The daily timer uploads `backups/pg-<stamp>.sql.gz` the same way.
+The first pull on a host that does not yet have `/opt/obs/.bootstrapped` runs `pg_dump` and uploads `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/pre-bootstrap-<stamp>.sql.gz` **before** it starts compose. If Postgres is already running and the upload fails, the script exits and does not recreate containers. Later deploys only restart `hook`, `worker` and `ui`. The daily timer uploads `backups/pg-<stamp>.sql.gz` the same way.
 
 `HOST` is derived from the instance public address (Elastic IP, so it survives stop/start) and is not printed.
 
@@ -113,6 +116,18 @@ In the target repo settings, add a webhook:
 
 Use an admin session for this step. Do not put that credential in Secrets Manager.
 
+### 4. Board UI (not created by this repo)
+
+The board is served at `https://board.<HOST>` (a separate host name, so its cookies and origin never mix with Metabase). Caddy sends that host only to `ui:8090`; `/hooks/github` and Metabase are unchanged. Before the first deploy that should open it:
+
+1. Create a GitHub App for sign-in (a repo admin, from a browser): callback URL `https://board.<HOST>/auth/callback`; repository permissions Issues read and write, Metadata read; no webhook; "Expire user authorization tokens" on; install it on the target repo only. Generate a client secret. Do not create a private key for this host.
+2. Store `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` and `UI_DECIDER_LOGINS` in the secret named by `GITHUB_OAUTH_SECRET_ID` (default `relentless-obs/github-oauth`) and add its ARN to the instance role (see `iam-policy.example.json`).
+3. Publish a release as usual. The next pull restarts `ui` with the new env file.
+
+Sessions live in the `ui` process memory only; a restart signs everyone out. The user's GitHub token never reaches the browser or the disk. Comments are posted with the signed-in user's token; reads use the read-only `GH_TOKEN`.
+
+Revert: point `current` back at the previous SHA (the board disappears with it), or remove the `GITHUB_OAUTH_SECRET_ID` secret values so `ui` answers 503. The new columns (`issues.milestone_number`, `issues.updated_at`) and tables (`milestones`, `board_signal`) are additive and can stay.
+
 ## Proving the acceptance criteria
 
 Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the operators' path; it does not need a host shell). `ingest/infra/row-counts.sh` is the same query via `docker exec` for someone who is already on the box. Each deploy also writes that result, one `table count` per line, to `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/rowcounts-<sha>-pre-<UTC timestamp>.txt` and `...-post-....txt`. A failed upload is logged and does not stop the deploy.
@@ -121,7 +136,7 @@ Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the o
 - **AC-2.** Deliver a real `issues` or `pull_request` event (GitHub's redelivery button is fine). Within 2 minutes the issue or PR row is visible in Metabase. This check is GitHub data only. The worker waits about 30 seconds to coalesce, then upserts. Langfuse freshness is AC-4.
 - **AC-3.** Redeliver the same `X-GitHub-Delivery`: still one `refresh_requests` row (`delivery_id` is unique) and the second response is 202. Send 10 events in a few seconds and count `SELECT count(*) FROM ingest_runs WHERE started_at > now() - interval '10 minutes'`. Expect at most 2 (one run already in progress, plus one coalesced follow-up). Unit coverage: `tests/test_coalesce.py`.
 - **AC-4.** With no new GitHub event, write a Langfuse score. The worker's fallback is 5 minutes, so the `scores` row is in Metabase within 6 minutes.
-- **AC-5.** From outside the VPC, a connection to port 5432 on the instance is refused. `aws ec2 describe-security-groups` shows no ingress on 5432. Compose has no `5432:5432` publish. `aws iam simulate-principal-policy` on the instance role allows `secretsmanager:GetSecretValue` only for the four ARNs in the example policy, allows `s3:PutObject` only on `backups/*`, and denies `s3:PutObject` on `current` and `releases/*`.
+- **AC-5.** From outside the VPC, a connection to port 5432 on the instance is refused. `aws ec2 describe-security-groups` shows no ingress on 5432. Compose has no `5432:5432` publish. `aws iam simulate-principal-policy` on the instance role allows `secretsmanager:GetSecretValue` only for the five ARNs in the example policy, allows `s3:PutObject` only on `backups/*`, and denies `s3:PutObject` on `current` and `releases/*`.
 - **AC-6.** `gitleaks detect` is clean. `.env.example` and the IAM examples are placeholders (`ACCOUNT_ID`, `REGION`, `SUFFIX`, `RELEASE_BUCKET`, `OWNER/REPO`, `PROVIDER/MODEL_ID`).
 - **AC-7.** Disable the external poller (delete its cron). `ingest/run_ingest.sh` no longer authorizes security-group ingress. New `ingest_runs` rows with `reason` `webhook` or `fallback` continue to appear from the on-host worker.
 - **AC-8.** A worker cycle with no newly closed session logs `judge_calls=0 judge_tokens=0` from `scorer/judge_runner.py`. Open sessions are still deterministic-scored when their growth key changes, and that path does not call the model. Unit coverage: `tests/test_eligibility.py`.
@@ -138,7 +153,7 @@ Run the SQL in `ingest/infra/row-counts.sql` from the Metabase SQL editor (the o
   - Save the Metabase result of `row-counts.sql` (issues, prs, runs, scores, traces).
   - After the bootstrap start, confirm `s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/pre-bootstrap-*.sql.gz` exists (`aws s3 ls s3://RELEASE_BUCKET/RELEASE_PREFIX/backups/`). That object is the `pg_dump` the puller takes before it touches containers. If Postgres was not running yet, the log says the dump was skipped.
   - Run `row-counts.sql` again. The five counts match the saved result.
-  - Publish a second SHA (or roll the pointer back). The puller restarts only `hook` and `worker`. Run `row-counts.sql` again; the counts still match. `obs_pgdata` is the same volume.
+  - Publish a second SHA (or roll the pointer back). The puller restarts only `hook`, `worker` and `ui`. Run `row-counts.sql` again; the counts still match. `obs_pgdata` is the same volume.
 
 ## Local checks
 

@@ -1,4 +1,4 @@
-"""Release puller: sha256 refusal, hook/worker-only restart, rollback keeps the previous tree."""
+"""Release puller: sha256 refusal, hook/worker/ui-only restart, rollback keeps the previous tree."""
 import json
 import os
 import pathlib
@@ -86,6 +86,9 @@ class DeployTests(unittest.TestCase):
                 *langfuse*) printf '%s\\n' '{"LANGFUSE_PUBLIC_KEY":"public-key-placeholder","LANGFUSE_SECRET_KEY":"secret-key-placeholder","LANGFUSE_HOST":"https://langfuse.example"}' ;;
                 *github-readonly*) printf '%s\\n' '{"GH_TOKEN":"readonly-token-placeholder"}' ;;
                 *webhook*) printf '%s\\n' '{"GITHUB_WEBHOOK_SECRET":"webhook-secret-placeholder"}' ;;
+                *github-oauth*)
+                  if [ "${FAKE_OAUTH:-}" != 1 ]; then echo "secret not found" >&2; exit 1; fi
+                  printf '%s\\n' '{"GITHUB_OAUTH_CLIENT_ID":"client-id-placeholder","GITHUB_OAUTH_CLIENT_SECRET":"client-secret-placeholder","UI_DECIDER_LOGINS":"Alice, bob"}' ;;
                 *) echo "unknown secret" >&2; exit 1 ;;
               esac
               exit 0
@@ -149,6 +152,7 @@ class DeployTests(unittest.TestCase):
             LANGFUSE_SECRET_ID=relentless-obs/langfuse
             GITHUB_TOKEN_SECRET_ID=relentless-obs/github-readonly
             GITHUB_WEBHOOK_SECRET_ID=relentless-obs/github-webhook
+            GITHUB_OAUTH_SECRET_ID=relentless-obs/github-oauth
             GITHUB_REPO=OWNER/REPO
             JUDGE_MODEL=PROVIDER/MODEL_ID
             HOST=placeholder.example
@@ -177,7 +181,7 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn('pg-password-placeholder', result.stdout + result.stderr)
         self.assertNotIn('readonly-token-placeholder', result.stdout + result.stderr)
 
-    def test_release_restarts_only_hook_and_worker_and_rolls_back(self):
+    def test_release_restarts_only_hook_worker_and_ui_and_rolls_back(self):
         root = self.tmp / 'root-ok'
         self._config(root)
         (root / '.bootstrapped').write_text('ok\n')
@@ -186,7 +190,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(os.readlink(root / 'current'), 'releases/' + SHA_A)
         docker = self.docker_log.read_text()
-        self.assertIn('up -d --no-deps --force-recreate hook worker', docker)
+        self.assertIn('up -d --no-deps --force-recreate hook worker ui', docker)
         self.assertNotIn(' down', ' ' + docker)
         self.assertNotIn('--volumes', docker)
         hook_env = (root / 'secrets.hook.env').read_text()
@@ -201,6 +205,17 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn('readonly-token-placeholder', first.stdout + first.stderr)
         self.assertEqual(stat.S_IMODE((root / 'secrets.hook.env').stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE((root / 'secrets.worker.env').stat().st_mode), 0o600)
+        # No login app yet: the ui env file still exists (compose needs it) and the
+        # deploy goes on; the ui then serves 503 until the secret is created.
+        ui_env = (root / 'secrets.ui.env').read_text()
+        self.assertEqual(stat.S_IMODE((root / 'secrets.ui.env').stat().st_mode), 0o600)
+        self.assertIn('GH_TOKEN=readonly-token-placeholder', ui_env)
+        self.assertIn('PG_PASSWORD=pg-password-placeholder', ui_env)
+        self.assertIn('UI_PUBLIC_ORIGIN=https://board.placeholder.example', ui_env)
+        self.assertNotIn('GITHUB_OAUTH_CLIENT_SECRET', ui_env)
+        self.assertNotIn('GITHUB_WEBHOOK_SECRET', ui_env)
+        self.assertNotIn('LANGFUSE', ui_env)
+        self.assertNotIn('client-secret-placeholder', worker_env + hook_env)
         lines_after_first = len(self.docker_log.read_text().splitlines())
         again = self._run(root)
         self.assertEqual(again.returncode, 0, again.stderr)
@@ -217,6 +232,25 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(rolled.returncode, 0, rolled.stderr)
         self.assertEqual(os.readlink(root / 'current'), 'releases/' + SHA_A)
         self.assertTrue((root / 'releases' / SHA_B).is_dir())
+
+    def test_ui_env_gets_login_app_and_deciders_when_the_secret_exists(self):
+        root = self.tmp / 'root-oauth'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        self._point(SHA_A)
+        env = self._env(root)
+        env['FAKE_OAUTH'] = '1'
+        result = subprocess.run(
+            ['bash', str(INFRA / 'deploy-pull.sh')],
+            env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ui_env = (root / 'secrets.ui.env').read_text()
+        self.assertIn('GITHUB_OAUTH_CLIENT_ID=client-id-placeholder', ui_env)
+        self.assertIn('GITHUB_OAUTH_CLIENT_SECRET=client-secret-placeholder', ui_env)
+        self.assertIn('UI_DECIDER_LOGINS=Alice,bob', ui_env)
+        self.assertNotIn('client-secret-placeholder', result.stdout + result.stderr)
+        self.assertNotIn('client-secret-placeholder', (root / 'secrets.worker.env').read_text())
+        self.assertNotIn('client-secret-placeholder', (root / 'secrets.hook.env').read_text())
 
     def test_bootstrap_does_not_delete_volumes(self):
         root = self.tmp / 'root-boot'
@@ -367,6 +401,11 @@ class PolicyTests(unittest.TestCase):
                 if 'down|' in code or '--volumes' in code and 'case' not in code and '|' in code:
                     continue
                 self.assertNotIn('--volumes', code)
+        ui = compose.split('\n  ui:\n', 1)[1].split('\n\n', 1)[0]
+        self.assertNotIn('ports:', ui)
+        self.assertIn('read_only: true', ui)
+        self.assertIn('ALL', ui)
+        self.assertIn('secrets.ui.env', ui)
         caddy = (INFRA / 'Caddyfile').read_text()
         self.assertIn('max_size 1MB', caddy)
         self.assertIn('reverse_proxy hook:8080', caddy)

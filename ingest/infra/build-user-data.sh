@@ -13,10 +13,11 @@ STACK_ID=${OBS_SECRET_ID:-relentless-obs/stack}
 LF_ID=${LANGFUSE_SECRET_ID:-relentless-obs/langfuse}
 GH_ID=${GITHUB_TOKEN_SECRET_ID:-relentless-obs/github-readonly}
 WH_ID=${GITHUB_WEBHOOK_SECRET_ID:-relentless-obs/github-webhook}
+OAUTH_ID=${GITHUB_OAUTH_SECRET_ID:-relentless-obs/github-oauth}
 
-python3 - "$BUCKET" "$PREFIX" "$REGION" "$REPO" "$MODEL" "$STACK_ID" "$LF_ID" "$GH_ID" "$WH_ID" <<'PY'
+python3 - "$BUCKET" "$PREFIX" "$REGION" "$REPO" "$MODEL" "$STACK_ID" "$LF_ID" "$GH_ID" "$WH_ID" "$OAUTH_ID" <<'PY'
 import base64, pathlib, sys
-bucket, prefix, region, repo, model, stack_id, lf_id, gh_id, wh_id = sys.argv[1:10]
+bucket, prefix, region, repo, model, stack_id, lf_id, gh_id, wh_id, oauth_id = sys.argv[1:11]
 here = pathlib.Path(".")
 config = """AWS_REGION=%s
 OBS_RELEASE_BUCKET=%s
@@ -25,9 +26,10 @@ OBS_SECRET_ID=%s
 LANGFUSE_SECRET_ID=%s
 GITHUB_TOKEN_SECRET_ID=%s
 GITHUB_WEBHOOK_SECRET_ID=%s
+GITHUB_OAUTH_SECRET_ID=%s
 GITHUB_REPO=%s
 JUDGE_MODEL=%s
-""" % (region, bucket, prefix, stack_id, lf_id, gh_id, wh_id, repo, model)
+""" % (region, bucket, prefix, stack_id, lf_id, gh_id, wh_id, oauth_id, repo, model)
 files = [
     ("/opt/obs/config.env", config.encode(), "0600"),
     ("/opt/obs/bin/deploy-pull.sh", (here / "deploy-pull.sh").read_bytes(), "0755"),
