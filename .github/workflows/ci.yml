@@ -61,6 +61,10 @@ jobs:
         if: hashFiles('ui/web/package-lock.json') != ''
         working-directory: ui/web
         run: npm run typecheck
+      - name: Unit tests (front)
+        if: hashFiles('ui/web/package-lock.json') != ''
+        working-directory: ui/web
+        run: npm test
       - name: Build
         if: hashFiles('ui/web/package-lock.json') != ''
         working-directory: ui/web

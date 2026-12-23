@@ -405,7 +405,8 @@ class App:
             return error(502, 'github_unavailable', 'GitHub did not answer. Try again.')
         pr_row = self.store.latest_pr(self.config.repo, number)
         labels = [label.get('name') for label in issue.get('labels') or [] if isinstance(label, dict) and label.get('name')]
-        column, anomaly = boardmod.derive_column(labels)
+        state = 'closed' if issue.get('state') == 'closed' else 'open'
+        column, anomaly = boardmod.derive_column(labels, state)
         items = [item for item in (timeline_item(e) for e in events if isinstance(e, dict)) if item is not None]
         items.sort(key=lambda item: item.get('createdAt') or '')
         milestone = issue.get('milestone') or None
@@ -413,7 +414,7 @@ class App:
             'number': number,
             'title': issue.get('title') or '',
             'url': issue.get('html_url') or 'https://github.com/%s/issues/%d' % (self.config.repo, number),
-            'state': 'closed' if issue.get('state') == 'closed' else 'open',
+            'state': state,
             'column': column,
             'anomaly': anomaly,
             'labels': labels,

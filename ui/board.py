@@ -37,13 +37,18 @@ def split_labels(text):
     return [part for part in str(text).split(',') if part]
 
 
-def derive_column(labels):
-    """(column, anomaly). Exactly one known `state:*` label gives its column.
+def derive_column(labels, state='open'):
+    """(column, anomaly). A closed issue is always ('done', None), whatever its
+    labels say (contract section 4), so an issue closed by hand does not sit in
+    a working column. For an open issue, exactly one known `state:*` label gives
+    its column.
 
     Zero gives ('none', 'missing-state'); two or more distinct gives
     ('none', 'multiple-states'). A `state:*` value that is not a column is not
     counted, so it reads as missing.
     """
+    if state == 'closed':
+        return 'done', None
     states = []
     for label in labels or []:
         if label.startswith(STATE_PREFIX):
@@ -75,13 +80,14 @@ def pr_view(row):
 
 def issue_card(repo, row, pr_row):
     labels = split_labels(row.get('labels'))
-    column, anomaly = derive_column(labels)
+    state = 'closed' if (row.get('state') or '').lower() == 'closed' else 'open'
+    column, anomaly = derive_column(labels, state)
     number = row['issue_number']
     return {
         'number': number,
         'title': row.get('title') or '',
         'url': 'https://github.com/%s/issues/%d' % (repo, number),
-        'state': 'closed' if (row.get('state') or '').lower() == 'closed' else 'open',
+        'state': state,
         'column': column,
         'anomaly': anomaly,
         'labels': labels,

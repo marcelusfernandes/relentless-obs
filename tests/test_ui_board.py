@@ -25,6 +25,52 @@ class ColumnTests(unittest.TestCase):
         self.assertEqual(board.derive_column(['state:parked', 'state:done']), ('done', None))
 
 
+class ClosedIssueColumnTests(unittest.TestCase):
+    """Contract section 4: a closed issue is always done, with no anomaly."""
+
+    def test_closed_with_in_progress_label_is_done(self):
+        self.assertEqual(board.derive_column(['state:in-progress', 'type:fix'], 'closed'), ('done', None))
+
+    def test_closed_without_state_label_is_done(self):
+        self.assertEqual(board.derive_column([], 'closed'), ('done', None))
+        self.assertEqual(board.derive_column(['epic'], 'closed'), ('done', None))
+
+    def test_closed_with_two_state_labels_is_done(self):
+        self.assertEqual(board.derive_column(['state:todo', 'state:review'], 'closed'), ('done', None))
+
+    def test_open_with_done_label_stays_done(self):
+        self.assertEqual(board.derive_column(['state:done'], 'open'), ('done', None))
+        self.assertEqual(board.derive_column(['state:done']), ('done', None))
+
+    def test_open_rule_is_unchanged(self):
+        self.assertEqual(board.derive_column(['state:in-progress'], 'open'), ('in-progress', None))
+        self.assertEqual(board.derive_column([], 'open'), ('none', 'missing-state'))
+        self.assertEqual(board.derive_column(['state:todo', 'state:review'], 'open'), ('none', 'multiple-states'))
+
+    def test_board_cards_follow_the_closed_rule(self):
+        app, store, _http = make_app()
+        cookies, _csrf = sign_in(app)
+        closed_at = utc(2026, 12, 23, 20)
+        store.issues = [
+            {'issue_number': 1, 'title': 'closed in progress', 'state': 'closed', 'labels': 'state:in-progress',
+             'milestone_number': None, 'created_at': utc(2026, 12, 1), 'updated_at': closed_at, 'closed_at': closed_at},
+            {'issue_number': 2, 'title': 'closed no state', 'state': 'closed', 'labels': 'type:fix',
+             'milestone_number': None, 'created_at': utc(2026, 12, 1), 'updated_at': closed_at, 'closed_at': closed_at},
+            {'issue_number': 3, 'title': 'closed two states', 'state': 'closed', 'labels': 'state:todo,state:review',
+             'milestone_number': None, 'created_at': utc(2026, 12, 1), 'updated_at': closed_at, 'closed_at': closed_at},
+            {'issue_number': 4, 'title': 'open done', 'state': 'open', 'labels': 'state:done',
+             'milestone_number': None, 'created_at': utc(2026, 12, 1), 'updated_at': closed_at, 'closed_at': None},
+            {'issue_number': 5, 'title': 'open in progress', 'state': 'open', 'labels': 'state:in-progress',
+             'milestone_number': None, 'created_at': utc(2026, 12, 1), 'updated_at': closed_at, 'closed_at': None},
+        ]
+        cards = {c['number']: c for c in app.handle('GET', '/api/board', cookies).json()['issues']}
+        got = {n: (c['state'], c['column'], c['anomaly']) for n, c in cards.items()}
+        self.assertEqual(got, {
+            1: ('closed', 'done', None), 2: ('closed', 'done', None), 3: ('closed', 'done', None),
+            4: ('open', 'done', None), 5: ('open', 'in-progress', None)})
+        self.assertEqual(cards[1]['labels'], ['state:in-progress'])  # labels still shown as they are
+
+
 class PayloadTests(unittest.TestCase):
     def setUp(self):
         self.app, self.store, self.http = make_app()

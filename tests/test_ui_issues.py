@@ -3,7 +3,7 @@ import json
 import unittest
 
 from ui import github as ghmod
-from ui_fakes import READ_TOKEN, make_app, sign_in, timeline_json, user_token, write_headers
+from ui_fakes import READ_TOKEN, issue_json, make_app, sign_in, timeline_json, user_token, write_headers
 
 
 class PanelTests(unittest.TestCase):
@@ -38,6 +38,23 @@ class PanelTests(unittest.TestCase):
         self.assertNotIn('label', closed)
         stamps = [item['createdAt'] for item in body['timeline']]
         self.assertEqual(stamps, sorted(stamps))
+
+    def test_closed_issue_panel_is_done_whatever_its_labels(self):
+        cases = {
+            'in-progress': [{'name': 'state:in-progress'}],
+            'no state': [{'name': 'type:fix'}],
+            'two states': [{'name': 'state:todo'}, {'name': 'state:review'}],
+        }
+        for name, labels in cases.items():
+            with self.subTest(case=name):
+                self.http.overrides[('GET', r'/repos/OWNER/REPO/issues/142$')] = (
+                    200, {}, json.dumps(issue_json(state='closed', labels=labels)).encode())
+                body = self.get().json()
+                self.assertEqual((body['state'], body['column'], body['anomaly']), ('closed', 'done', None))
+        self.http.overrides[('GET', r'/repos/OWNER/REPO/issues/142$')] = (
+            200, {}, json.dumps(issue_json(labels=[{'name': 'state:done'}])).encode())
+        body = self.get().json()
+        self.assertEqual((body['state'], body['column'], body['anomaly']), ('open', 'done', None))
 
     def test_reads_use_the_read_only_token(self):
         self.get()
