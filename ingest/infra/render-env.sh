@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# Fetch the four logical secrets and write one env file per service (mode 0600).
+# Fetch the logical secrets and write one env file per service (mode 0600).
 # hook: webhook secret + database. worker: database, read-only GitHub token, Langfuse, judge.
+# ui: its own read-only database role (obs_ui, never the stack credential), the read-only
+# GitHub token, the board login app (client id/secret) and the deciders' numeric account ids.
+# The obs_ui password is generated once on the host into $ROOT/ui-db.password (0600) and
+# never leaves it; deploy-pull.sh hands Postgres only its SCRAM verifier (ui_db_role.py).
 # Never prints secret values. Names come from /opt/obs/config.env.
+# The board login secret is optional: when it cannot be read, hook and worker still
+# deploy, and the ui service starts unconfigured (503 on api/* and auth/*).
 set -euo pipefail
 ROOT=${OBS_ROOT:-/opt/obs}
 CONFIG=${OBS_CONFIG:-$ROOT/config.env}
 HOOK_OUT=${OBS_HOOK_SECRETS_FILE:-$ROOT/secrets.hook.env}
 WORKER_OUT=${OBS_WORKER_SECRETS_FILE:-$ROOT/secrets.worker.env}
+UI_OUT=${OBS_UI_SECRETS_FILE:-$ROOT/secrets.ui.env}
+UI_DB_PASSWORD_FILE=${OBS_UI_DB_PASSWORD_FILE:-$ROOT/ui-db.password}
 if [ ! -f "$CONFIG" ]; then
   echo "render-env: missing $CONFIG" >&2
   exit 1
@@ -20,6 +28,8 @@ REGION=${AWS_REGION:-us-east-2}
 : "${LANGFUSE_SECRET_ID:?set LANGFUSE_SECRET_ID}"
 : "${GITHUB_TOKEN_SECRET_ID:?set GITHUB_TOKEN_SECRET_ID}"
 : "${GITHUB_WEBHOOK_SECRET_ID:?set GITHUB_WEBHOOK_SECRET_ID}"
+# Added with the board UI. config.env of an existing host does not have it, hence the default.
+GITHUB_OAUTH_SECRET_ID=${GITHUB_OAUTH_SECRET_ID:-relentless-obs/github-oauth}
 
 fetch() {
   aws secretsmanager get-secret-value --secret-id "$1" --region "$REGION" --query SecretString --output text
@@ -29,10 +39,22 @@ STACK_JSON=$(fetch "$OBS_SECRET_ID")
 LF_JSON=$(fetch "$LANGFUSE_SECRET_ID")
 GH_JSON=$(fetch "$GITHUB_TOKEN_SECRET_ID")
 WH_JSON=$(fetch "$GITHUB_WEBHOOK_SECRET_ID")
+if ! OAUTH_JSON=$(fetch "$GITHUB_OAUTH_SECRET_ID" 2>/dev/null); then
+  OAUTH_JSON=""
+  echo "render-env: board login secret not readable; the ui service stays unconfigured" >&2
+fi
 umask 077
-export STACK_JSON LF_JSON GH_JSON WH_JSON HOOK_OUT WORKER_OUT
+if [ ! -s "$UI_DB_PASSWORD_FILE" ]; then
+  tmp_pw=$(mktemp "$UI_DB_PASSWORD_FILE.XXXXXX")
+  python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(32))' > "$tmp_pw"
+  chmod 600 "$tmp_pw"
+  mv -f "$tmp_pw" "$UI_DB_PASSWORD_FILE"
+  echo "render-env: generated the ui database password file" >&2
+fi
+chmod 600 "$UI_DB_PASSWORD_FILE"
+export STACK_JSON LF_JSON GH_JSON WH_JSON OAUTH_JSON HOOK_OUT WORKER_OUT UI_OUT UI_DB_PASSWORD_FILE
 python3 - <<'PY'
-import json, os, sys
+import json, os, re, sys
 
 def load(raw):
     raw = (raw or "").strip()
@@ -55,6 +77,8 @@ stack = load(os.environ.get("STACK_JSON", ""))
 lf = load(os.environ.get("LF_JSON", ""))
 gh = load(os.environ.get("GH_JSON", ""))
 wh = load(os.environ.get("WH_JSON", ""))
+oauth = load(os.environ.get("OAUTH_JSON", ""))
+host = os.environ.get("HOST", "").strip()
 vals = [
     ("PG_USER", pick(stack, "PG_USER")),
     ("PG_PASSWORD", pick(stack, "PG_PASSWORD")),
@@ -69,6 +93,10 @@ vals = [
     ("GITHUB_REPO", os.environ.get("GITHUB_REPO", "") or pick(stack, "GITHUB_REPO")),
     ("JUDGE_MODEL", os.environ.get("JUDGE_MODEL", "") or pick(stack, "JUDGE_MODEL")),
     ("JUDGE_ENABLED", os.environ.get("JUDGE_ENABLED", "false") or "false"),
+    ("GITHUB_OAUTH_CLIENT_ID", pick(oauth, "GITHUB_OAUTH_CLIENT_ID", "client_id")),
+    ("GITHUB_OAUTH_CLIENT_SECRET", pick(oauth, "GITHUB_OAUTH_CLIENT_SECRET", "client_secret")),
+    ("UI_DECIDER_IDS", os.environ.get("UI_DECIDER_IDS", "") or pick(oauth, "UI_DECIDER_IDS")),
+    ("UI_PUBLIC_ORIGIN", os.environ.get("UI_PUBLIC_ORIGIN", "") or ("https://board." + host if host else "")),
 ]
 required = (
     "PG_USER", "PG_PASSWORD", "PG_DB", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY",
@@ -78,8 +106,22 @@ have = dict(vals)
 missing = [key for key in required if not have.get(key)]
 if missing:
     sys.exit("render-env: missing values after secret fetch: " + ", ".join(missing))
+optional_ui = ("GITHUB_OAUTH_CLIENT_ID", "GITHUB_OAUTH_CLIENT_SECRET", "UI_DECIDER_IDS", "UI_PUBLIC_ORIGIN")
+have["UI_DECIDER_IDS"] = ",".join(p for p in re.split(r"[\s,]+", have.get("UI_DECIDER_IDS") or "") if p)
+if pick(oauth, "UI_DECIDER_LOGINS") and not have["UI_DECIDER_IDS"]:
+    print("render-env: UI_DECIDER_LOGINS is no longer read; put numeric account ids in UI_DECIDER_IDS", file=sys.stderr)
+with open(os.environ["UI_DB_PASSWORD_FILE"]) as fh:
+    ui_db_password = fh.read().strip()
+if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", ui_db_password):
+    sys.exit("render-env: the ui database password file is malformed")
 for key, val in vals:
+    val = have.get(key) or ""
     if "\n" in val or "\r" in val:
+        if key in optional_ui:
+            # A broken board login secret must not stop the hook and worker deploy.
+            print("render-env: %s is not a single line; the ui service stays unconfigured" % key, file=sys.stderr)
+            have[key] = ""
+            continue
         sys.exit("render-env: %s must be a single line" % key)
 hook_names = ("PG_USER", "PG_PASSWORD", "PG_DB", "PG_HOST", "GITHUB_REPO", "GITHUB_WEBHOOK_SECRET")
 worker_names = (
@@ -87,16 +129,23 @@ worker_names = (
     "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST",
     "OPENROUTER_API_KEY", "JUDGE_MODEL", "JUDGE_ENABLED",
 )
+ui_names = (
+    "PG_USER", "PG_PASSWORD", "PG_DB", "PG_HOST", "GITHUB_REPO", "GH_TOKEN",
+    "GITHUB_OAUTH_CLIENT_ID", "GITHUB_OAUTH_CLIENT_SECRET", "UI_DECIDER_IDS", "UI_PUBLIC_ORIGIN",
+)
+# The ui never gets the stack credential (superuser, also used by Metabase).
+ui_override = {"PG_USER": "obs_ui", "PG_PASSWORD": ui_db_password}
 
-def write_file(path, names):
+def write_file(path, names, override=None):
     with open(path, "w") as fh:
         for name in names:
-            val = have.get(name) or ""
+            val = (override or {}).get(name) or have.get(name) or ""
             if val:
                 fh.write("%s=%s\n" % (name, val))
     os.chmod(path, 0o600)
 
 write_file(os.environ["HOOK_OUT"], hook_names)
 write_file(os.environ["WORKER_OUT"], worker_names)
-print("render-env: wrote hook and worker env files")
+write_file(os.environ["UI_OUT"], ui_names, ui_override)
+print("render-env: wrote hook, worker and ui env files")
 PY

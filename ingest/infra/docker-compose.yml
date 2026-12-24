@@ -1,6 +1,6 @@
 # Run from /opt/obs/compose (deploy-pull.sh copies this file there).
 # Project name "obs" keeps the existing volume obs_pgdata. Do not rename the
-# project or the pgdata volume. Postgres is not published; hook and worker
+# project or the pgdata volume. Postgres is not published; hook, worker and ui
 # reach it as hostname "postgres" on this network.
 name: obs
 services:
@@ -84,6 +84,40 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  ui:
+    # Board UI (ui/): same image as hook and worker. Port 8090 is not published;
+    # Caddy reaches it as ui:8090 for https://board.<HOST>. The front is the
+    # prebuilt ui/web/dist inside the release tree. Users' GitHub tokens stay in
+    # this process's memory only, so the container needs no writable volume.
+    # secrets.ui.env signs it in to Postgres as obs_ui (SELECT on the board tables
+    # only, read-only transactions, no other database), never as the stack role
+    # above that postgres and metabase use. deploy-pull.sh starts it only after
+    # that role passes its privilege check, and keeps it stopped otherwise. See
+    # ui_db_role.py.
+    image: obs-runtime:local
+    restart: unless-stopped
+    env_file:
+      - ../secrets.ui.env
+    environment:
+      PG_HOST: postgres
+      UI_BIND: 0.0.0.0
+      UI_PORT: "8090"
+    command: ["python3", "-m", "ui.server"]
+    volumes:
+      - ../current:/opt/obs/current:ro
+    working_dir: /opt/obs/current
+    user: "65534:65534"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
+      interval: 10s
+      retries: 12
 volumes:
   pgdata: {}
   caddy_data: {}

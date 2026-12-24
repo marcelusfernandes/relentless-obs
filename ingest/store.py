@@ -8,9 +8,9 @@ import os
 import psycopg2
 
 try:
-    from schema import apply_extra_schema
+    from schema import apply_extra_schema, check_ui_role
 except ImportError:
-    from ingest.schema import apply_extra_schema
+    from ingest.schema import apply_extra_schema, check_ui_role
 
 
 def connect(application_name):
@@ -25,8 +25,14 @@ def connect(application_name):
 
 
 def ensure_schema(conn):
+    """Common migration, committed here; then the obs_ui check in its own transaction.
+
+    The role check never raises, so a refused obs_ui cannot stop the webhook or the
+    worker (A12)."""
     with conn.cursor() as cur:
         apply_extra_schema(cur)
+    conn.commit()
+    check_ui_role(conn)
 
 
 def insert_pending(conn, delivery_id, event, repo):
@@ -216,9 +222,16 @@ def record_judge_failure(conn, key, rec):
         )
 
 
-def record_cursors(conn, github_cursor, langfuse_cursor):
+def cursor_names(repo):
+    """Cursor rows are per repository: ('github:<repo>', 'langfuse:<repo>')."""
+    suffix = ':%s' % str(repo).lower() if repo else ''
+    return 'github' + suffix, 'langfuse' + suffix
+
+
+def record_cursors(conn, github_cursor, langfuse_cursor, repo=None):
+    names = cursor_names(repo)
     with conn.cursor() as cur:
-        for name, value in (('github', github_cursor), ('langfuse', langfuse_cursor)):
+        for name, value in ((names[0], github_cursor), (names[1], langfuse_cursor)):
             cur.execute(
                 """
                 INSERT INTO ingest_cursors (name, cursor)

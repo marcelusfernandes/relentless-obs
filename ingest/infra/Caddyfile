@@ -1,3 +1,14 @@
+# Global options. A client gets 10 s to send its request headers (slowloris).
+# No body or write timeout here: api/events is a long-lived stream. The ui
+# service limits body read time and concurrent connections itself.
+{
+	servers {
+		timeouts {
+			read_header 10s
+		}
+	}
+}
+
 # Public listener. HOST is the Elastic IP's stable sslip.io name (set at deploy time).
 # Only 80/443 are published. /hooks/github is the only path forwarded to the hook.
 {$HOST} {
@@ -14,4 +25,15 @@
 	handle {
 		reverse_proxy metabase:3000
 	}
+}
+
+# Board UI (ui/, docs/board-ui). Its own hostname, so its session cookie and its
+# scripts never share an origin with Metabase. Every path goes to the ui service,
+# which answers 401 on api/* without a session. sslip.io resolves board.<ip>.sslip.io
+# to the same address. Caddy flushes text/event-stream (api/events) at once.
+board.{$HOST} {
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy ui:8090
 }

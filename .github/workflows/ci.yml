@@ -7,7 +7,9 @@ permissions:
   contents: read
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    # Pinned: the role test of the board ui needs Postgres 16 server binaries, which Ubuntu 24.04 (noble)
+    # carries. ubuntu-latest moved to a release without the postgresql-16 package.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,6 +22,7 @@ jobs:
           bash -n ingest/run_ingest.sh
           bash -n ingest/infra/user-data.sh
           bash -n ingest/infra/deploy-pull.sh
+          bash -n ingest/infra/deploy-core.sh
           bash -n ingest/infra/render-env.sh
           bash -n ingest/infra/backup-db.sh
           bash -n ingest/infra/row-counts.sh
@@ -32,21 +35,73 @@ jobs:
           tar -xzf /tmp/caddy.tgz -C /tmp caddy
           chmod +x /tmp/caddy
           HOST=placeholder.example /tmp/caddy validate --config ingest/infra/Caddyfile --adapter caddyfile
+      - name: Postgres 16 binaries (role test of the board ui)
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends postgresql-16
+          fi
+          /usr/lib/postgresql/16/bin/initdb --version
       - name: Unit tests
         env:
           CADDY_BIN: /tmp/caddy
+          PG_BIN: /usr/lib/postgresql/16/bin
+          OBS_REQUIRE_PG_TEST: "1"
         run: |
           pip install -r requirements.txt
           python -m unittest discover -s tests -v
-      - name: Release bundle hashes
-        run: bash ingest/infra/pack-release.sh dist
       - name: Ruff (errors only)
         run: pip install ruff && ruff check --select E9,F63,F7,F82 .
-  release-bundle:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  web:
+    # Board UI front (ui/web, owned by the delivery lead): typecheck, build, and the
+    # release bundle with ui/web/dist inside. Steps that need the front run once
+    # ui/web/package-lock.json is committed.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: hashFiles('ui/web/package-lock.json') != ''
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/web/package-lock.json
+      - name: Install (lockfile only)
+        if: hashFiles('ui/web/package-lock.json') != ''
+        working-directory: ui/web
+        # --ignore-scripts: no package's install script runs in CI.
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Typecheck
+        if: hashFiles('ui/web/package-lock.json') != ''
+        working-directory: ui/web
+        run: npm run typecheck
+      - name: Unit tests (front)
+        if: hashFiles('ui/web/package-lock.json') != ''
+        working-directory: ui/web
+        run: npm test
+      - name: Build
+        if: hashFiles('ui/web/package-lock.json') != ''
+        working-directory: ui/web
+        run: npm run build
+      - name: Release bundle hashes
+        run: bash ingest/infra/pack-release.sh dist
+      - name: Bundle carries the built front
+        if: hashFiles('ui/web/package-lock.json') != ''
+        run: tar -tzf dist/obs-*.tar.gz | grep -qx 'ui/web/dist/index.html'
+  release-bundle:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: hashFiles('ui/web/package-lock.json') != ''
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/web/package-lock.json
+      - name: Build the board front
+        if: hashFiles('ui/web/package-lock.json') != ''
+        working-directory: ui/web
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
       - name: Pack the reviewed main SHA
         run: bash ingest/infra/pack-release.sh dist
       - name: Upload release bundle
