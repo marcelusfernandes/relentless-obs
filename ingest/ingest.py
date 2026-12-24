@@ -67,6 +67,39 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS turn_cap_role text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS turn_cap_count int;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS stop_reasons text;
 CREATE TABLE IF NOT EXISTS ingest_log (id serial PRIMARY KEY, ran_at timestamptz DEFAULT now(), runs int, prs int, issues int, scores int, observations int);
+-- Board dashboard: the overview indicators per repo, aggregates only. obs_ui reads this view
+-- (ingest/schema.py UI_READ_TABLES) and never the rows of runs or scores. Created once, so an
+-- ingest does not lock it on every run; change it under a new name. A score counts for a repo
+-- through its session id, or through its trace when it has no session.
+DO $ui_dashboard$
+BEGIN
+  IF to_regclass('public.ui_dashboard') IS NULL THEN
+    CREATE VIEW ui_dashboard AS
+    SELECT k.repo,
+      (SELECT count(*) FROM runs r WHERE r.repo = k.repo) AS runs,
+      (SELECT count(*) FROM prs p WHERE p.repo = k.repo) AS prs,
+      (SELECT count(*) FROM issues i WHERE i.repo = k.repo) AS issues,
+      (SELECT count(*) FROM scores s WHERE split_part(s.session_id, '#', 1) = k.repo
+         OR (coalesce(s.session_id, '') = '' AND EXISTS (
+               SELECT 1 FROM traces t WHERE t.trace_id = s.trace_id AND split_part(t.session_id, '#', 1) = k.repo))) AS scores,
+      a.resolution_rate, a.total_cost, a.cost_per_resolution, a.ci_rework, a.tool_errors, a.turns, a.turn_cap
+    FROM (SELECT repo FROM runs UNION SELECT repo FROM prs UNION SELECT repo FROM issues) k
+    CROSS JOIN LATERAL (
+      SELECT round(100.0 * avg(r.resolved::int), 1) AS resolution_rate,
+             round(sum(r.cost_total)::numeric, 2) AS total_cost,
+             round((sum(r.cost_total) / nullif(sum(r.resolved::int), 0))::numeric, 2) AS cost_per_resolution,
+             coalesce(sum(r.ci_rounds_total), 0) AS ci_rework,
+             coalesce(sum(r.tool_error_count), 0) AS tool_errors,
+             coalesce(sum(r.turns_used), 0) AS turns,
+             count(*) FILTER (WHERE r.hit_turn_cap) AS turn_cap
+      FROM runs r WHERE r.repo = k.repo) a
+    WHERE k.repo IS NOT NULL;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'obs_ui') THEN
+      GRANT SELECT ON ui_dashboard TO obs_ui;
+    END IF;
+  END IF;
+END
+$ui_dashboard$;
 """
 
 _AUTH = None

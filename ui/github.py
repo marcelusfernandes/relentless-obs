@@ -6,7 +6,7 @@ pass a fake, so no test reaches GitHub.
 
 Two kinds of token:
 - the host's read-only token (GH_TOKEN) for reads of the issue and its timeline;
-- the signed-in user's token for the one write (a comment), for `GET /user`, and
+- the signed-in user's token for comments and decisions, for `GET /user`, and
   for the access check (`GET /repos/{repo}`) at sign-in and every few minutes.
 The user's token is never logged and never returned to the browser.
 """
@@ -245,7 +245,34 @@ class GitHub:
                 return items, False
         return items, True
 
-    # ---- the one write, with the user's token
+    # ---- writes with the signed-in user's token
+    def mark_decided(self, number, user_token):
+        # Never replace all labels from a snapshot. Add the wake-up label before
+        # removing pending, so a refused write leaves the request visible.
+        url = self._repo_url('/issues/%d/labels' % number)
+        status, _, raw = self._call('POST', url, token=user_token,
+                                    payload={'labels': ['human:decided']}, what='mark decided')
+        if status != 200:
+            raise GitHubError(status, 'mark decided')
+        added = self._json(raw, 'mark decided')
+        if not isinstance(added, list) or not any(isinstance(x, dict) and x.get('name') == 'human:decided'
+                                                 for x in added):
+            raise GitHubError(0, 'mark decided')
+        if not any(isinstance(x, dict) and x.get('name') == 'human:pending' for x in added):
+            return
+        status, _, raw = self._call('DELETE', url + '/human%3Apending', token=user_token, what='clear pending')
+        if status == 200:
+            remaining = self._json(raw, 'clear pending')
+        elif status == 404:  # The resumed worker may already have cleared pending.
+            remaining = self.issue(number).get('labels')
+        else:
+            raise GitHubError(status, 'clear pending')
+        if not isinstance(remaining, list):
+            raise GitHubError(0, 'clear pending')
+        names = [x.get('name') for x in remaining if isinstance(x, dict)]
+        if 'human:pending' in names or 'human:decided' not in names:
+            raise GitHubError(0, 'decision unconfirmed')
+
     def create_comment(self, number, body, user_token):
         status, _h, raw = self._call('POST', self._repo_url('/issues/%d/comments' % number), token=user_token,
                                      payload={'body': body}, what='POST comment')

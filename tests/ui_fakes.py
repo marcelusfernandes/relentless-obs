@@ -45,6 +45,8 @@ class FakeStore:
                             'url': 'https://github.com/OWNER/REPO/milestone/3'}]
         self.last_ingest_at = utc(2026, 12, 23, 22, 9, 41)
         self.board_signal = {}
+        # ui_dashboard rows by repo, as the view returns them (numeric columns as Decimal).
+        self.dashboards = {}
         self.notifications = []
         self.down = False
         self.calls = []
@@ -67,6 +69,11 @@ class FakeStore:
     def signal(self, repo):
         self._check('signal')
         return self.board_signal.get(repo)
+
+    def dashboard(self, repo):
+        self._check('dashboard')
+        self.calls.append(('dashboard', repo))
+        return dict(self.dashboards.get(repo, {}))
 
     def cursor(self):
         return FakeSignalCursor(self)

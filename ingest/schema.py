@@ -82,8 +82,8 @@ CREATE TABLE IF NOT EXISTS board_signal (
 );
 """
 
-# Database role of the board UI service (obs_ui). It may only read the five tables
-# the board shows and starts every transaction read-only. One DO block does two things:
+# Database role of the board UI service (obs_ui). It may only read the tables in
+# UI_READ_TABLES and starts every transaction read-only. One DO block does two things:
 # 1. Restrict: create the role NOLOGIN if absent, reset its attributes and settings,
 #    drop its group memberships (a member can SET ROLE even with NOINHERIT) and every
 #    privilege granted to it directly, except CONNECT on this database, USAGE on
@@ -108,7 +108,8 @@ CREATE TABLE IF NOT EXISTS board_signal (
 # PUBLIC's own privileges are never changed here (other roles may depend on them);
 # ui_db_role.py --audit and --restrict-public are the pre-deploy step for that.
 UI_ROLE = 'obs_ui'
-UI_READ_TABLES = ('issues', 'prs', 'milestones', 'ingest_log', 'board_signal')
+# ui_dashboard is a view of aggregates over runs, prs, issues and scores (ingest/ingest.py).
+UI_READ_TABLES = ('issues', 'prs', 'milestones', 'ingest_log', 'board_signal', 'ui_dashboard')
 UI_CONNECTION_LIMIT = 30
 UI_ROLE_SETTINGS = ('default_transaction_read_only=on', 'statement_timeout=10s', 'idle_in_transaction_session_timeout=30s')
 UI_ROLE_LOCK = "hashtext('obs_ui_role')"

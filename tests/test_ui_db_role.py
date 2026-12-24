@@ -1,7 +1,7 @@
 """The board UI's own database role (`obs_ui`) against a real, throwaway Postgres 16.
 
 Proves: obs_ui signs in with the SCRAM verifier from ingest/infra/ui_db_role.py,
-reads the five board tables, cannot write anything or read other tables even
+reads the board tables and the dashboard view, cannot write anything or read other tables even
 after turning read-only off, cannot connect to the Metabase database, and still
 gets LISTEN/NOTIFY. An obs_ui that already exists with too many privileges is
 fixed in the same transaction that lets it sign in; privileges it would get
@@ -215,7 +215,7 @@ class PgRoleTests(unittest.TestCase):
         self.assertIn('not permitted to log in', str(caught.exception))
 
     def assertHealthy(self):
-        """The role as the deploy leaves it: signs in, five tables, nothing else."""
+        """The role as the deploy leaves it: signs in, the board tables and view, nothing else."""
         self.assertTrue(self.can_login())
         self.assertEqual(self.query(
             "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolinherit, rolconnlimit, "
@@ -357,6 +357,48 @@ class PgRoleTests(unittest.TestCase):
         self.assertIsNotNone(data['last_ingest_at'])
         self.assertEqual(store.signal('OWNER/REPO'), 'fp1')
         self.assertEqual(store.latest_pr('OWNER/REPO', 6)['pr_number'], 9)
+
+    def test_dashboard_view_gives_aggregates_per_repo_only(self):
+        from ui.dashboard import build_dashboard
+        self.stack_sql(
+            "INSERT INTO runs (session_id, repo, issue_number, resolved, cost_total, ci_rounds_total, tool_error_count, "
+            "turns_used, hit_turn_cap) VALUES "
+            "('DASH/REPO#1', 'DASH/REPO', 1, true, 1.0, 2, 3, 10, false), "
+            "('DASH/REPO#2', 'DASH/REPO', 2, false, 0.5, 1, 0, 40, true), "
+            "('DASH/REPO#3', 'DASH/REPO', 3, true, 0.25, NULL, NULL, 5, NULL), "
+            "('DASH/OTHER#1', 'DASH/OTHER', 1, true, 9.0, 7, 7, 70, true)",
+            "INSERT INTO issues (repo, issue_number, title, state) VALUES ('DASH/REPO', 1, 'i', 'open'), "
+            "('DASH/EMPTY', 1, 'i', 'open')",
+            "INSERT INTO prs (repo, pr_number, issue_number, title, state) VALUES ('DASH/REPO', 1, 1, 'p', 'open')",
+            "INSERT INTO traces (trace_id, session_id) VALUES ('dash-t1', 'DASH/REPO#2'), ('dash-t2', 'DASH/OTHER#1')",
+            "INSERT INTO scores (score_id, name, session_id, trace_id) VALUES "
+            "('dash-s1', 'x', 'DASH/REPO#1', NULL), ('dash-s2', 'x', NULL, 'dash-t1'), "
+            "('dash-s3', 'x', '', 'dash-t2'), ('dash-s4', 'x', 'DASH/OTHER#1', NULL)")
+        try:
+            store = self.store()
+            self.assertEqual(build_dashboard(store.dashboard('DASH/REPO')), {
+                'runs': 3, 'prs': 1, 'issues': 1, 'scores': 2, 'resolutionRate': 66.7, 'totalCost': 1.75,
+                'costPerResolution': 0.88, 'ciRework': 3, 'toolErrors': 3, 'turns': 55, 'turnCap': 1})
+            self.assertEqual(build_dashboard(store.dashboard('DASH/EMPTY')), {
+                'runs': 0, 'prs': 0, 'issues': 1, 'scores': 0, 'resolutionRate': None, 'totalCost': None,
+                'costPerResolution': None, 'ciRework': 0, 'toolErrors': 0, 'turns': 0, 'turnCap': 0})
+            self.assertEqual(store.dashboard('NOBODY/REPO'), {})
+            # The view gives obs_ui the aggregates, never the rows behind them.
+            conn = self.ui()
+            try:
+                for table in ('runs', 'scores', 'traces'):
+                    with self.subTest(table=table):
+                        with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                            with conn.cursor() as cur:
+                                cur.execute('SELECT 1 FROM %s LIMIT 1' % table)
+                        conn.rollback()
+            finally:
+                conn.close()
+            self.assertHealthy()
+        finally:
+            self.stack_sql("DELETE FROM runs WHERE repo LIKE 'DASH/%'", "DELETE FROM issues WHERE repo LIKE 'DASH/%'",
+                           "DELETE FROM prs WHERE repo LIKE 'DASH/%'", "DELETE FROM traces WHERE trace_id LIKE 'dash-%'",
+                           "DELETE FROM scores WHERE score_id LIKE 'dash-%'")
 
     def test_listen_works_for_the_ui_role(self):
         store = self.store()

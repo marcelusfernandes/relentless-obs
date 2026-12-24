@@ -107,3 +107,22 @@ export function subscribe(onVersion: (version: string) => void, onState: (open: 
     source?.close();
   };
 }
+
+export type Dashboard = Record<
+  "runs" | "prs" | "issues" | "scores" | "resolutionRate" | "totalCost" | "costPerResolution" |
+  "ciRework" | "toolErrors" | "turns" | "turnCap", number | null
+>;
+
+export async function getDashboard(signal: AbortSignal): Promise<Dashboard> {
+  return (await call("api/dashboard", { signal })).json();
+}
+
+export async function decideIssue(number: number, csrfToken: string): Promise<void> {
+  const res = await call(`api/issues/${number}/decide`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+    body: "{}",
+  });
+  const result = await res.json();
+  if (res.status !== 200 || result?.number !== number || result?.decided !== true) throw new ApiError(res.status, "unconfirmed");
+}

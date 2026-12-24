@@ -5,7 +5,7 @@ UI_BIND=0.0.0.0 inside the container and does not publish the port, so the only
 client is Caddy on the Docker network, at https://board.<HOST>.
 
 Database: the service signs in as its own role (`obs_ui`, see ingest/schema.py),
-which can only SELECT the five tables it reads, cannot reach the Metabase database,
+which can only SELECT the tables and the dashboard view it reads, cannot reach the Metabase database,
 and starts every transaction read-only. Its reads also ask for read-only
 transactions here, so even a wrong grant would not let a bug change the data.
 
@@ -61,6 +61,12 @@ FROM milestones WHERE repo = %s
 """
 
 
+DASHBOARD_SQL = """
+SELECT runs, prs, issues, scores, resolution_rate, total_cost, cost_per_resolution, ci_rework, tool_errors, turns, turn_cap
+FROM ui_dashboard WHERE repo = %s
+"""
+
+
 class PgBoardStore:
     def __init__(self, connect=None):
         self._connect = connect or _connect
@@ -110,6 +116,18 @@ class PgBoardStore:
             cur.execute('SELECT fingerprint FROM board_signal WHERE repo = %s', (repo,))
             row = cur.fetchone()
             return row['fingerprint'] if row else None
+        return self._query(run)
+
+    def dashboard(self, repo):
+        """The overview row of `repo`, {} when it has no data yet. Unavailable until
+        the ingest has created the view."""
+        def run(cur):
+            cur.execute("SELECT to_regclass('ui_dashboard') AS t")
+            if cur.fetchone()['t'] is None:
+                raise StoreUnavailable()
+            cur.execute(DASHBOARD_SQL, (repo,))
+            row = cur.fetchone()
+            return dict(row) if row else {}
         return self._query(run)
 
     def wait_for_signal(self, timeout):

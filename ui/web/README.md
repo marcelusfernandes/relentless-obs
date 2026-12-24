@@ -5,8 +5,8 @@ timeline, and a comment box. It talks to the `ui` service of this repo through
 [`docs/board-ui/api-contract.md`](../../docs/board-ui/api-contract.md) and to
 nothing else. It holds no secret and no data of its own.
 
-Scope is cut 1 ("see and talk"). Creating issues and milestones (cut 2) and the
-dashboard numbers (cut 3) are not here yet; the Dashboard page is a placeholder.
+Dashboard shows aggregate delivery data. An open blocked issue awaiting
+a human decision has a one-click action independent of the comment draft.
 
 ## Run it
 
@@ -60,9 +60,9 @@ never be deployed and is not part of `dist/`.
 Rules the code keeps:
 
 - **The server decides the column.** The browser never derives it from labels.
-- **No state writes.** No drag, no label change. The one write is a comment.
-- **GitHub text is text.** Titles, descriptions and comments are rendered as plain
-  text, never as HTML. Links leave the app only to `https://github.com/`.
+- **No state writes.** A decision replaces only the human marker labels.
+- **Descriptions render as Markdown.** Raw HTML is skipped. HTTP(S) links open
+  in a separate tab. Titles and comments remain plain text.
 - **No remote images.** Avatars are initials, so the page loads nothing from
   another origin. A strict `Content-Security-Policy` (`default-src 'self'`,
   plus `style-src 'self' 'unsafe-inline'` for the components' own style tags)
@@ -164,9 +164,9 @@ Open points, for a human:
    menu with "Sign out" sits in the page bar. A reviewer may prefer a small
    patch of the copied file instead; that trades easy pack updates for less
    workaround code.
-2. **One JavaScript file of about 705 kB (193 kB gzipped).** Most of it is the
+2. **One JavaScript bundle.** Most of it is the
    App Shell. Fine for an internal tool; splitting it is possible later.
-3. **Description and comments are plain text.** Markdown is not rendered in cut 1.
+3. **Remote images in descriptions are links.**
 4. **Not proven against GitHub or the host yet.** The app has run against the
    mock and, on 2026-12-23, against the `ui` service of this repo with GitHub
    and Postgres simulated by the fakes in `tests/ui_fakes.py`. Real sign-in,

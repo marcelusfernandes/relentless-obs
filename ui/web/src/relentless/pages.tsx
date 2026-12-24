@@ -1,6 +1,6 @@
-// The smaller pages: Milestones, the Dashboard placeholder, the sign-in page and the account menu in the bar.
+// The smaller pages: Milestones, the sign-in page and the account menu in the bar.
 import type { ReactNode } from "react";
-import { Analytics01Icon, CubeIcon, GithubIcon, Logout01Icon } from "@hugeicons/core-free-icons";
+import { CubeIcon, GithubIcon, Logout01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button-clean";
 import { Dropdown, EmptyState, Icon, Loading, Skeleton } from "@/components/ui/app-shell";
 import { initialsOf, safeGitHubUrl } from "./logic.ts";
@@ -103,17 +103,6 @@ export function MilestonesPage({ repo, milestones, loading, onOpen, account }: {
     </div>
   );
 }
-
-export const DashboardPage = ({ repo, account }: { repo: string; account: ReactNode }) => (
-  <div className="rl-page">
-    <PageBar repo={repo} title={t.dashboard}>
-      {account}
-    </PageBar>
-    <div className="rl-fill">
-      <EmptyState icon={Analytics01Icon} title={t.dashboardTitle} text={t.dashboardText} />
-    </div>
-  </div>
-);
 
 /** Shown instead of the app while nobody is signed in. It holds no data: only a link to the sign-in. */
 export const LoginPage = ({ href, failed, onRetry }: { href: string; failed: boolean; onRetry: () => void }) => (

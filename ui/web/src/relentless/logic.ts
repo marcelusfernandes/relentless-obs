@@ -144,3 +144,7 @@ export function roomAt(appWidth: number, sideWidth: number, collapsed: boolean):
     panel: { default: Math.min(PANEL.default, room), min: Math.min(PANEL.min, room), max: Math.min(PANEL.max, room) },
   };
 }
+
+export function canDecide(issue: Pick<Issue, "state" | "column" | "labels">): boolean {
+  return issue.state === "open" && issue.column === "blocked" && needsDecision(issue) && !issue.labels.includes("human:decided");
+}

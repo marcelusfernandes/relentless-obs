@@ -31,9 +31,8 @@ the 5 minutes are counted when the failure is known; a failure of the service's
 own read token on a comment answers `502` and keeps the session; `updatedAt`
 can be `null`; what the web app does with an answer to a sign-out.
 
-Scope is cut 1 of the product cut ("see and talk"): board, issue panel with one
-timeline, comments. Creating issues and milestones (cut 2) and the dashboard
-data (cut 3) are reserved names only.
+The board now includes a delivery dashboard, Markdown issue descriptions
+and a one-click human decision. Comments remain a separate action.
 
 ## 1. Rules
 
@@ -55,7 +54,7 @@ data (cut 3) are reserved names only.
    Writes use the token of the signed-in user, so GitHub shows the human as the
    author, never a bot.
 5. **The server derives the column.** The browser never recomputes it from labels.
-6. **The UI never writes a `state:*` label.** Cut 1 has one write: a comment.
+6. **The UI never writes a `state:*` label.** Writes are comments and the pending-to-decided transition.
 7. JSON, UTF-8, timestamps in ISO 8601 UTC (`2026-12-23T22:10:05Z`).
 
 ## 2. Errors
@@ -309,7 +308,7 @@ the history and the comments cannot come from it.
 - `timelineTruncated` is true when the server stopped before the end. The
   server reads from the oldest entry, so the newest entries are the ones left
   out. The browser says so below the list and links to the issue on GitHub.
-- `body` is source text. The browser shows it as text and never as HTML.
+- `body` is source text. Issue descriptions render as Markdown with raw HTML disabled. Comments remain plain text.
 
 ### `POST api/issues/{number}/comments`
 
@@ -328,12 +327,25 @@ Answer `201`:
 The comment is created with the token of the signed-in user. It adds no label
 and starts no agent run.
 
+### `GET api/dashboard`
+
+Reads the configured repository's aggregate row in `ui_dashboard`. The response
+has counts for `runs`, `prs`, `issues`, `scores`, `ciRework`, `toolErrors`, `turns`
+and `turnCap`, plus `resolutionRate` in percent and `totalCost` and
+`costPerResolution` in USD. Missing rates or costs are null.
+
+### `POST api/issues/{number}/decide`
+
+Use the same session, Origin and CSRF checks as a comment. No parameters.
+The signed-in user adds `human:decided` and removes only `human:pending`.
+Success returns 200 with `{"number":142,"decided":true}` for issue 142.
+A closed, non-blocked, already decided or non-pending issue returns 409.
+On 502 inspect the labels before retrying, as the first write may have succeeded.
+
 ## 6. Reserved for later cuts
 
-- `POST api/issues`, `POST api/milestones` (cut 2).
-- `GET api/dashboard` (cut 3).
-- Decision (`human:decided`) and "comment and send to the agent"
-  (`human:comment`). Both are outside cut 1.
+- `POST api/issues`, `POST api/milestones`.
+- Comment and send to the agent (`human:comment`).
 
 ## 7. Open points
 
