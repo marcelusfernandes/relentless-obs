@@ -206,6 +206,35 @@ row_counts() {
   fi
 }
 
+# Read-only, before PUBLIC loses CONNECT/TEMPORARY: login roles that are not
+# superusers (obs_ui excluded) per database, and open sessions. Logged and kept in
+# backups/; a role whose CONNECT on another database came only from PUBLIC is named.
+# Never stops the deploy.
+public_audit() {
+  local script="$1" stamp dir out key line
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  dir="${OBS_BACKUP_DIR:-/var/backups/obs}"
+  install -d -m 0700 "$dir"
+  out="$dir/ui-db-audit-${sha:-unknown}-${stamp}.txt"
+  if ! python3 -I "$script" --audit \
+      | docker exec -i obs-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At -F " "' > "$out" 2>/dev/null; then
+    log "database audit failed; going on"
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    log "audit ${line}"
+  done < "$out"
+  while read -r line; do
+    log "audit: login role ${line% *} loses CONNECT on database ${line#* } (it came from PUBLIC)"
+  done < <(awk 'NF == 6 && $6 == "t" { print $1 " " $2 }' "$out")
+  key="backups/ui-db-audit-${sha:-unknown}-${stamp}.txt"
+  if aws s3 cp "$out" "s3://${BUCKET}/${PREFIX}/${key}" --region "$REGION" >/dev/null; then
+    log "database audit uploaded ${key}"
+  else
+    log "database audit upload failed for ${key}; deploy continues"
+  fi
+}
+
 # The board ui signs in to Postgres as obs_ui (SELECT on the board tables only),
 # not as the stack role. ui_db_role.py's SQL turns obs_ui's LOGIN off, then in one
 # transaction restricts the role, checks its effective privileges (PUBLIC's and
@@ -232,8 +261,13 @@ ui_db_role() {
     fi
     sleep 2
   done
-  if err=$( { python3 -I "$script" --password-file "$pwfile" \
+  public_audit "$script"
+  # PUBLIC's CONNECT/TEMPORARY go first (ui_db_role.py --restrict-public): the check
+  # below refuses obs_ui while PUBLIC has them, and the host has no shell for a
+  # manual step. Metabase and the services sign in as the stack superuser.
+  if err=$( { { python3 -I "$script" --restrict-public && python3 -I "$script" --password-file "$pwfile"; } \
       | docker exec -i obs-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q' >/dev/null; } 2>&1 ); then
+    rm -f "$ROOT/ui-login-pending"
     log "ui database role ok"
     return 0
   fi
@@ -263,10 +297,13 @@ ui_login_off() {
     | stack_psql 2>/dev/null | tail -n 1 || true)
   case "$state" in
     false|absent)
+      rm -f "$ROOT/ui-login-pending"
       log "obs_ui sign-in is off (read back: ${state})"
       ;;
     *)
-      log "obs_ui sign-in could not be confirmed off (read back: ${state:-no answer}); the ui stays stopped"
+      # Pending until a read-back says off (or the role passes): every run tries again.
+      touch "$ROOT/ui-login-pending"
+      log "obs_ui sign-in could not be confirmed off (read back: ${state:-no answer}); the ui stays stopped; pending, tried again next run"
       ;;
   esac
   return 0
@@ -473,6 +510,10 @@ main() {
     exit 0
   fi
   refresh_host
+  if [ -f "$ROOT/ui-login-pending" ]; then
+    log "obs_ui sign-in still pending off from an earlier run; turning it off again"
+    ui_login_off
+  fi
   local tmp sha digest applied checked tar dest self
   tmp=$(mktemp)
   aws s3 cp "s3://${BUCKET}/${PREFIX}/current" "$tmp" --region "$REGION"

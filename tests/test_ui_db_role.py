@@ -528,6 +528,33 @@ class PgRoleTests(unittest.TestCase):
         self.apply_role_script()
         self.assertHealthy()
 
+    def test_the_deploy_input_takes_public_away_and_passes_on_a_fresh_cluster(self):
+        # What a fresh cluster grants PUBLIC, plus a non-superuser login role relying on it.
+        default = ['GRANT CONNECT, TEMPORARY ON DATABASE %s TO PUBLIC' % d for d in ('metabase', 'postgres', 'template1')]
+        self.stack_sql(*(default + ['GRANT TEMPORARY ON DATABASE obs TO PUBLIC',
+                                    "CREATE ROLE reporter LOGIN PASSWORD 'reporter-placeholder'"]))
+        try:
+            env = dict(os.environ, PGPASSWORD=STACK_PASSWORD)
+            audit = subprocess.run([os.path.join(self.pg_bin, 'psql'), '-h', self.sock, '-p', str(self.port),
+                                    '-U', STACK_USER, '-d', 'obs', '-v', 'ON_ERROR_STOP=1', '-At', '-F', ' '],
+                                   input=self.script_sql('--audit'), env=env, capture_output=True, text=True,
+                                   check=True).stdout.splitlines()
+            self.assertIn('reporter metabase t t f t', audit)
+            self.assertIn('reporter obs t t f f', audit)  # obs keeps CONNECT; only TEMPORARY goes
+            # deploy-core.sh: --restrict-public, then the role SQL, in one psql run.
+            pw = os.path.join(self.tmp, 'ui-db.password')
+            with open(pw, 'w') as fh:
+                fh.write(UI_PASSWORD)
+            self.psql(self.script_sql('--restrict-public') + self.script_sql('--password-file', pw))
+            self.assertHealthy()
+            self.assertEqual(self.query(
+                "SELECT has_database_privilege('reporter', 'metabase', 'CONNECT'), "
+                "has_database_privilege('reporter', 'obs', 'CONNECT'), has_database_privilege('reporter', 'obs', 'TEMPORARY')"),
+                (False, True, False))
+        finally:
+            self.stack_sql('DROP ROLE IF EXISTS reporter')
+            self.psql(self.script_sql('--restrict-public'))
+
     def test_a_migration_that_finds_a_problem_turns_sign_in_off(self):
         open_session = self.ui()
         self.stack_sql('GRANT SELECT ON runs TO PUBLIC')

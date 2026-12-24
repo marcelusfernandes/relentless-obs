@@ -72,7 +72,10 @@ AUDIT_SQL = """\\echo Login roles that are not superusers (%(role)s excluded), p
 SELECT r.rolname AS role, d.datname AS database,
        has_database_privilege(r.oid, d.oid, 'CONNECT') AS can_connect,
        has_database_privilege(r.oid, d.oid, 'TEMPORARY') AS can_temp,
-       EXISTS (SELECT 1 FROM aclexplode(d.datacl) a WHERE a.grantee = r.oid AND a.privilege_type = 'CONNECT') AS own_connect_grant
+       EXISTS (SELECT 1 FROM aclexplode(d.datacl) a WHERE a.grantee = r.oid AND a.privilege_type = 'CONNECT') AS own_connect_grant,
+       d.datname <> current_database() AND has_database_privilege(r.oid, d.oid, 'CONNECT')
+         AND NOT EXISTS (SELECT 1 FROM aclexplode(d.datacl) a WHERE a.grantee = r.oid AND a.privilege_type = 'CONNECT')
+         AS loses_connect
 FROM pg_roles r CROSS JOIN pg_database d
 WHERE r.rolcanlogin AND NOT r.rolsuper AND r.rolname <> '%(role)s' AND d.datallowconn
 ORDER BY 1, 2;

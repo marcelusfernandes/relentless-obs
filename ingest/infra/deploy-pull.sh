@@ -10,10 +10,13 @@
 set -euo pipefail
 ROOT=${OBS_ROOT:-/opt/obs}
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-for core in "$here/deploy-core.sh" "$ROOT/bin/deploy-core.sh" "$ROOT/current/ingest/infra/deploy-core.sh"; do
+# Last resort: a release tree an installer up to 3e18ccb verified and unpacked,
+# then left behind when its apply failed and it put back the old current.
+for core in "$here/deploy-core.sh" "$ROOT/bin/deploy-core.sh" "$ROOT/current/ingest/infra/deploy-core.sh" \
+            $(ls -1t "$ROOT"/releases/*/ingest/infra/deploy-core.sh 2>/dev/null); do
   if [ -f "$core" ]; then
     exec bash "$core" "$@"
   fi
 done
-echo "deploy-pull: deploy-core.sh not found next to $0, in $ROOT/bin or in $ROOT/current" >&2
+echo "deploy-pull: deploy-core.sh not found next to $0, in $ROOT/bin, $ROOT/current or $ROOT/releases" >&2
 exit 1

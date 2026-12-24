@@ -67,6 +67,11 @@ class DeployTests(unittest.TestCase):
                 cp "$TARBALL_FILE" "$dest"
                 exit 0
               fi
+              if [[ "$dest" == *"/backups/ui-db-audit-"* ]]; then
+                mkdir -p "$ROWCOUNT_DIR"
+                cp "$src" "$ROWCOUNT_DIR/$(basename "$dest")"
+                exit 0
+              fi
               if [[ "$dest" == *"/backups/rowcounts-"* ]]; then
                 if [ "${AWS_ROWCOUNT_FAIL:-}" = 1 ]; then
                   echo "rowcount upload refused" >&2
@@ -130,6 +135,10 @@ class DeployTests(unittest.TestCase):
                     "CONTEXT:  PL/pgSQL function inline_code_block line 120 at RAISE" \
                     "LINE 1: ALTER ROLE obs_ui WITH LOGIN PASSWORD '$verifier';" >&2
                   exit 3
+                fi
+                if [[ "$input" == *"Login roles that are not superusers"* ]]; then
+                  printf '%s\n' "Login roles that are not superusers (obs_ui excluded), per database:" ${DOCKER_AUDIT_ROWS:+"$DOCKER_AUDIT_ROWS"}
+                  exit 0
                 fi
                 if [[ "$input" == *"rolcanlogin::text"* ]]; then
                   printf '%s\n' "${DOCKER_UI_LOGIN:-false}"  # the sign-in read-back
@@ -379,6 +388,33 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn('SCRAM-SHA-256', logged)
         self.assertNotIn('LINE 1', logged)
 
+    def test_the_deploy_audits_then_takes_public_away_before_the_role(self):
+        root = self.tmp / 'root-public'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        env = self._env(root)
+        env['DOCKER_PS_ID'] = 'container'
+        env['DOCKER_AUDIT_ROWS'] = 'reporter metabase t t f t'
+        self._point(SHA_A)
+        result = subprocess.run(['bash', str(INFRA / 'deploy-pull.sh')], env=env, text=True, capture_output=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('audit reporter metabase t t f t', result.stderr)
+        self.assertIn('audit: login role reporter loses CONNECT on database metabase (it came from PUBLIC)', result.stderr)
+        self.assertIn('database audit uploaded backups/ui-db-audit-%s-' % SHA_A, result.stderr)
+        self.assertTrue(list((self.tmp / 'rowcounts').glob('ui-db-audit-%s-*.txt' % SHA_A)))
+        stdin = self.docker_stdin.read_text()
+        audit_at = stdin.index('Login roles that are not superusers')
+        revoke_at = stdin.index('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC')
+        role_at = stdin.index('WITH LOGIN PASSWORD')
+        self.assertLess(audit_at, revoke_at)
+        self.assertLess(revoke_at, role_at)
+        # Revokes and role SQL go to one psql run, so a refusal rolls back nothing of PUBLIC's change.
+        block = stdin[stdin.rindex('--- ', 0, revoke_at):]
+        self.assertIn('WITH LOGIN PASSWORD', block.split('\n--- ')[0])
+        self.assertIn('ui database role ok', result.stderr)
+        self.assertEqual((root / 'ui-checked').read_text().strip(), SHA_A)
+
     def test_bootstrap_does_not_delete_volumes(self):
         root = self.tmp / 'root-boot'
         self._config(root)
@@ -608,6 +644,33 @@ class DeployTests(unittest.TestCase):
         self.assertIn('already applied', idle.stderr)
         self.assertEqual(self._docker_since(mark), [])
 
+    def test_a_failed_first_update_from_the_previous_installer_is_retried(self):
+        new = (self.tarball, self.digest)
+        root = self.tmp / 'root-from-base-fail'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        (root / 'bin').mkdir()
+        shutil.copy(BASE_INSTALLER, root / 'bin' / 'deploy-pull.sh')
+        self._use(self._package('older-fail', self._older))
+        self._point(SHA_A)
+        self.assertEqual(self._run_installed(root).returncode, 0)
+        env = self._env(root)
+        env['DOCKER_PS_ID'] = 'container'
+        env['DOCKER_FAIL_SUBSTR'] = 'build hook'
+        self._use(new, env)
+        self._point(SHA_B)
+        # 3e18ccb's installer installs the launcher only, fails the build, puts back current.
+        failed = self._run_installed(root, env)
+        self.assertNotEqual(failed.returncode, 0, failed.stderr)
+        self.assertFalse((root / 'bin' / 'deploy-core.sh').exists())
+        self.assertEqual(os.readlink(root / 'current'), 'releases/' + SHA_A)
+        # Next timer run: the launcher finds the unpacked release and finishes the update.
+        del env['DOCKER_FAIL_SUBSTR']
+        retry = self._run_installed(root, env)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_B)
+        self.assertEqual((root / 'bin' / 'deploy-core.sh').read_bytes(), (INFRA / 'deploy-core.sh').read_bytes())
+
     def test_rollback_to_an_older_release_and_forward_again(self):
         new = (self.tarball, self.digest)
         root = self.tmp / 'root-round-trip'
@@ -691,6 +754,7 @@ class DeployTests(unittest.TestCase):
         # The sign-in is turned off without the password file and read back; here the
         # read-back says it is still on, and the log says so.
         self.assertIn('obs_ui sign-in could not be confirmed off (read back: true)', failed.stderr)
+        self.assertTrue((root / 'ui-login-pending').exists())
         docker = self._docker_since(mark)
         stop_at = docker.index(next(line for line in docker if line.endswith(' stop ui')))
         off_at = max(i for i, line in enumerate(docker) if 'exec -i' in line and '-At' in line)
@@ -705,6 +769,9 @@ class DeployTests(unittest.TestCase):
         self._point(SHA_B)
         retry = self._run_installed(root, env)
         self.assertEqual(retry.returncode, 0, retry.stderr)
+        # The pending sign-in is turned off again first, then the release passes.
+        self.assertIn('obs_ui sign-in still pending off from an earlier run; turning it off again', retry.stderr)
+        self.assertFalse((root / 'ui-login-pending').exists())
         self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_B)
         self.assertEqual((root / 'ui-checked').read_text().strip(), SHA_B)
 

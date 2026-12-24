@@ -44,6 +44,8 @@ class FakeGitHub:
         kind, repo, limit = args[0], args[args.index('-R') + 1], int(args[args.index('--limit') + 1])
         self.calls.append((kind, repo, limit, '--search' in args))
         rows = (self.issues if kind == 'issue' else self.prs).get(repo, [])
+        if '--search' in args:
+            rows = rows[:1000]  # the search API stops at 1,000 results whatever the limit
         return [dict(r) for r in rows[:limit]]
 
 
@@ -181,6 +183,18 @@ class IngestGitHubTests(unittest.TestCase):
         self.gh.issues = {'OWNER/C': [issue('OWNER/C', n) for n in range(1, 11)]}
         self.ingest('OWNER/C', '--full')
         self.assertEqual(self.query("SELECT count(*) FROM issues WHERE repo = 'OWNER/C'"), [(10,)])
+
+    def test_a_delta_search_at_the_1000_cap_lists_everything(self):
+        self.gh.issues = {'OWNER/E': [issue('OWNER/E', n) for n in range(1, 1502)]}
+        self.ingest('OWNER/E')
+        self.gh.calls.clear()
+        # Every issue changed; the one past the search cap must still be seen.
+        self.gh.issues = {'OWNER/E': [issue('OWNER/E', n, 'changed %d' % n) for n in range(1, 1502)]}
+        err = self.ingest('OWNER/E')
+        self.assertIn('issue search hit the 1000-result cap; listing all', err)
+        self.assertEqual([c[3] for c in self.gh.calls if c[0] == 'issue'][0], True)
+        self.assertEqual(self.query("SELECT title FROM issues WHERE repo = 'OWNER/E' AND issue_number = 1501"), [('changed 1501',)])
+        self.assertEqual(self.query("SELECT count(*) FROM issues WHERE repo = 'OWNER/E'"), [(1501,)])
 
     def test_null_updated_at_stays_null(self):
         row = issue('OWNER/D', 4)

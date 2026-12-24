@@ -184,6 +184,10 @@ def make_agent_of(by_id):
     return agent_of
 
 
+# `gh issue/pr list --search` goes through the search API, which stops at 1,000 results.
+GH_SEARCH_CAP = 1000
+
+
 def prune_github(gone, repo, issue_rows, pr_rows, complete):
     """Delete issues/PRs of `repo` that the read no longer returned, only after a complete read.
 
@@ -215,12 +219,18 @@ def main():
     read = {'complete': True}
 
     def gh_list(kind, fields, day):
-        def page(limit):
-            cmd = [kind, 'list', '-R', a.repo, '--state', 'all', '--limit', str(limit), '--json', fields]
-            if day:
-                cmd += ['--search', 'updated:>=%s' % day]
-            return gh_json(*cmd) or []
-        rows, complete = fetch_all(page, cap=max_items)
+        def lister(search):
+            def page(limit):
+                cmd = [kind, 'list', '-R', a.repo, '--state', 'all', '--limit', str(limit), '--json', fields]
+                if search:
+                    cmd += ['--search', 'updated:>=%s' % search]
+                return gh_json(*cmd) or []
+            return page
+        rows, complete = fetch_all(lister(day), cap=max_items)
+        if day and len(rows) >= GH_SEARCH_CAP:
+            # GitHub search returns at most 1,000 results whatever the limit: list everything instead.
+            print('warn: %s search hit the %d-result cap; listing all' % (kind, GH_SEARCH_CAP), file=sys.stderr)
+            rows, complete = fetch_all(lister(None), cap=max_items)
         if not complete:
             print('warn: %s list stopped at %d rows; deletions and cursor skipped' % (kind, len(rows)), file=sys.stderr)
             read['complete'] = False
