@@ -127,7 +127,16 @@ class PgBoardStore:
                 raise StoreUnavailable()
             cur.execute(DASHBOARD_SQL, (repo,))
             row = cur.fetchone()
-            return dict(row) if row else {}
+            if not row:
+                return {}
+            # Keep the overview available during the first ingest after an upgrade.
+            cur.execute("SELECT to_regclass('ui_delivery') AS t")
+            if cur.fetchone()['t'] is not None:
+                cur.execute('SELECT reports FROM ui_delivery WHERE repo = %s', (repo,))
+                details = cur.fetchone()
+                if details:
+                    row['reports'] = details['reports']
+            return dict(row)
         return self._query(run)
 
     def wait_for_signal(self, timeout):

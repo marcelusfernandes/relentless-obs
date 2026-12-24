@@ -1,6 +1,6 @@
 """`GET api/dashboard`: the overview indicators of the configured repo.
 
-One flat JSON object. Counts are integers; resolutionRate is a percentage with one
+Overview totals and optional repository reports. Counts are integers; resolutionRate is a percentage with one
 decimal; totalCost and costPerResolution are USD with two decimals. A value the data
 cannot give (no runs yet, no resolved run) is null, never a made-up number. The
 numbers come from the `ui_dashboard` view (ingest/ingest.py), the same formulas as
@@ -45,4 +45,6 @@ def build_dashboard(row):
         if value is None and not row and column in ZERO_WITHOUT_DATA:
             value = 0
         out[key] = _number(value, kind)
+    if 'reports' in row:
+        out['reports'] = row['reports']
     return out

@@ -100,6 +100,54 @@ BEGIN
   END IF;
 END
 $ui_dashboard$;
+-- Only new batches can be attributed to a repo. Leave older log entries untouched.
+ALTER TABLE ingest_log ADD COLUMN IF NOT EXISTS repo text;
+DO $delivery$
+BEGIN
+  IF to_regclass('public.ui_delivery') IS NULL THEN
+    CREATE VIEW ui_delivery AS
+    SELECT k.repo, jsonb_build_object(
+      'pullRequests', ARRAY(
+        SELECT jsonb_build_object(
+          'number', p.pr_number, 'title', p.title, 'issue', p.issue_number,
+          'state', CASE WHEN p.merged THEN 'merged' ELSE lower(p.state) END, 'ci', p.ci_status,
+          'rounds', p.ci_rounds_total, 'files', p.changed_files, 'additions', p.additions,
+          'deletions', p.deletions, 'created', p.created_at, 'merged', p.merged_at)
+        FROM prs p WHERE p.repo = k.repo ORDER BY p.pr_number DESC),
+      'byIssue', ARRAY(
+        SELECT jsonb_build_object(
+          'number', r.issue_number, 'title', r.issue_title, 'resolved', r.resolved,
+          'cost', r.cost_total, 'turns', r.turns_used, 'capped', r.hit_turn_cap,
+          'roles', string_to_array(r.turn_cap_role, ', '), 'errors', r.tool_error_count,
+          'rounds', r.ci_rounds_total, 'pr', r.pr_number, 'prState', r.pr_state,
+          'related', ARRAY(SELECT p.pr_number FROM prs p WHERE p.repo = r.repo AND
+            (p.issue_number = r.issue_number OR p.head_ref ~ ('^relentless/(issue-)?' || r.issue_number || '([^0-9]|$)'))
+            ORDER BY p.pr_number),
+          'models', r.models, 'scope', r.scope_adherence, 'hygiene', r.hygiene)
+        FROM runs r WHERE r.repo = k.repo ORDER BY r.issue_number),
+      'tools', ARRAY(
+        SELECT jsonb_build_object('name', t.tool, 'calls', sum(t.calls), 'errors', sum(t.errors))
+        FROM tool_usage t JOIN runs r USING (session_id) WHERE r.repo = k.repo
+        GROUP BY t.tool ORDER BY sum(t.calls) DESC, t.tool LIMIT 15),
+      'agents', ARRAY(
+        SELECT jsonb_build_object(
+          'role', a.agent_role, 'agents', count(DISTINCT a.agent_id) FILTER (
+            WHERE a.agent_id NOT LIKE 'legacy:%' AND a.agent_id <> ''),
+          'llm', sum(a.n_llm_calls), 'calls', sum(a.n_tool_calls), 'errors', sum(a.tool_errors),
+          'cost', round(sum(a.cost)::numeric, 4), 'input', sum(a.input_tokens), 'output', sum(a.output_tokens))
+        FROM agent_stats a JOIN runs r USING (session_id) WHERE r.repo = k.repo
+        GROUP BY a.agent_role ORDER BY sum(a.cost) DESC, a.agent_role),
+      'lastIngest', (SELECT jsonb_build_object('at', l.ran_at, 'runs', l.runs, 'prs', l.prs,
+                          'issues', l.issues, 'scores', l.scores, 'observations', l.observations)
+                     FROM ingest_log l WHERE l.repo = k.repo ORDER BY l.id DESC LIMIT 1)
+    ) AS reports
+    FROM ui_dashboard k;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'obs_ui') THEN
+      GRANT SELECT ON ui_delivery TO obs_ui;
+    END IF;
+  END IF;
+END
+$delivery$;
 """
 
 _AUTH = None
@@ -493,7 +541,7 @@ def main():
             fp_ms = ms_rows
         if board_signal.signal_if_changed(cur, a.repo, board_signal.fingerprint(issue_rows, pr_rows, fp_ms)):
             print('board: change signalled', file=sys.stderr)
-        cur.execute('INSERT INTO ingest_log (runs, prs, issues, scores, observations) VALUES (%s,%s,%s,%s,%s)', (len(run_rows), len(pr_rows), len(issue_rows), len(score_rows), len(obs)))
+        cur.execute('INSERT INTO ingest_log (repo, runs, prs, issues, scores, observations) VALUES (%s,%s,%s,%s,%s,%s)', (a.repo, len(run_rows), len(pr_rows), len(issue_rows), len(score_rows), len(obs)))
         if payload and read['complete']:
             record_cursors(conn, payload['github_cursor'], payload['langfuse_cursor'], repo=a.repo)
     # An incomplete read never becomes the snapshot the next delta merges into.
