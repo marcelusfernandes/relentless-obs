@@ -1,0 +1,113 @@
+// Every sentence the board shows, in one place, so the language can change without touching the screens.
+import type { Anomaly, ColumnId, PullRequest } from "./types.ts";
+
+export const columnLabel: Record<ColumnId, string> = {
+  todo: "To do",
+  "in-progress": "In progress",
+  review: "In review",
+  blocked: "Blocked",
+  done: "Done",
+  none: "No state",
+};
+
+/** Marker labels the board shows as badges, in this order. The label itself stays in the tooltip. */
+export const markerText: Record<string, string> = {
+  "human:pending": "Needs your decision",
+  "human:decided": "Decided",
+  "review:changes-requested": "Changes requested",
+  "review:approved": "Review approved",
+  "merge:human": "Merge by a human",
+};
+
+export const anomalyText: Record<Exclude<Anomaly, null>, string> = {
+  "missing-state": "This issue has no state label.",
+  "multiple-states": "This issue has more than one state label.",
+};
+
+export const ciText: Record<PullRequest["ci"], string> = {
+  success: "CI passed",
+  failure: "CI failed",
+  pending: "CI running",
+  unknown: "CI unknown",
+};
+
+export const prStateText: Record<PullRequest["state"], string> = { open: "open", merged: "merged", closed: "closed" };
+
+export const t = {
+  app: "Relentless",
+  board: "Board",
+  milestones: "Milestones",
+  dashboard: "Dashboard",
+  allMilestones: "All milestones",
+  noMilestone: "No milestone",
+  allIssues: "All issues",
+  needsDecision: "Needs your decision",
+  noIssues: "No issues",
+  boardEmptyTitle: "No issues yet",
+  boardEmptyText: "Open issues of the repository show up here, each in the column of its state label.",
+  filterEmptyTitle: "Nothing matches",
+  filterEmptyText: "No issue matches the milestone and filter you picked.",
+  clearFilters: "Clear filters",
+  live: "Live",
+  polling: "Checking every 20 seconds",
+  staleTitle: "The board may be out of date",
+  staleText: (age: string) => `The last sync with GitHub was ${age}. The board catches up on its own when the sync runs again.`,
+  neverSynced: "The first sync with GitHub has not finished yet.",
+  refreshFailed: "Could not refresh the board. Trying again.",
+  loadFailedTitle: "The board did not load",
+  loadFailedText: "The service did not answer. Try again in a moment.",
+  retry: "Try again",
+  signOut: "Sign out",
+  signedInAs: "Signed in as",
+  openOnGitHub: "Open on GitHub",
+  issue: "Issue",
+  nothingOpenTitle: "Nothing open",
+  nothingOpenText: "Pick a card to read the issue, follow its history and leave a comment.",
+  issueFailedTitle: "The issue did not load",
+  issueFailedText: "GitHub did not answer. Try again in a moment.",
+  issueGoneText: "This issue is not in the repository.",
+  description: "Description",
+  noDescription: "No description.",
+  showMore: "Show more",
+  showLess: "Show less",
+  details: "Details",
+  state: "State",
+  milestone: "Milestone",
+  pullRequest: "Pull request",
+  labels: "Labels",
+  author: "Author",
+  created: "Created",
+  none: "None",
+  activity: "Activity",
+  timelineTruncated: "This issue has a long history. The newest entries are on GitHub.",
+  bot: "agent",
+  commentPlaceholder: "Leave a comment…",
+  comment: "Comment",
+  commentHint: "Posted on GitHub under your name.",
+  commentPosted: "Comment posted",
+  commentFailed: "The comment was not posted. Try again.",
+  sessionExpired: "Your session ended. Reload the page and sign in again.",
+  pendingWarning: "Commenting does not resume the agent. Resuming requires the decision (label human:decided).",
+  closed: "Closed",
+  due: "Due",
+  noDueDate: "No due date",
+  milestonesEmptyTitle: "No milestones yet",
+  milestonesEmptyText: "Milestones of the repository show up here with their progress.",
+  showOnBoard: "Show on the board",
+  issuesDone: (closed: number, total: number) => `${closed} of ${total} done`,
+  dashboardTitle: "The dashboard comes later",
+  dashboardText: "Runs, cost and resolution rate move here in a later cut. Until then, the numbers stay where they are today.",
+  loginTitle: "Relentless",
+  loginText: "The board is open to the deciders of this repository. Sign in with your GitHub account.",
+  loginButton: "Sign in with GitHub",
+  loginFailed: "The service did not answer. Try again in a moment.",
+};
+
+export const eventText = {
+  labeled: "added",
+  unlabeled: "removed",
+  closed: "closed the issue",
+  reopened: "reopened the issue",
+  milestoned: "added this to the milestone",
+  demilestoned: "removed this from the milestone",
+};

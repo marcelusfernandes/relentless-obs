@@ -1,0 +1,160 @@
+// One shell, three pages. The address after `#` says which page, which milestone and which issue is open.
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Analytics01Icon, CubeIcon, InboxIcon, Layers01Icon } from "@hugeicons/core-free-icons";
+import { AppShell, useToast, useWorkArea, type ShellGroup, type ShellNavItem } from "@/components/ui/app-shell";
+import { getMe, isUnauthorized, loginUrl, logout } from "@/relentless/api.ts";
+import { BoardPage } from "@/relentless/board.tsx";
+import { IssuePanel } from "@/relentless/issue-panel.tsx";
+import { formatRoute, needsDecision, parseRoute, type Route } from "@/relentless/logic.ts";
+import { Account, DashboardPage, LoginPage, MilestonesPage } from "@/relentless/pages.tsx";
+import { useShellFit } from "@/relentless/shell-fit.ts";
+import { t } from "@/relentless/strings.ts";
+import { css, loginCss } from "@/relentless/styles.ts";
+import type { Me } from "@/relentless/types.ts";
+import { useBoard } from "@/relentless/use-board.ts";
+
+type Session = { status: "loading" } | { status: "anonymous" } | { status: "failed" } | { status: "ready"; me: Me };
+
+function useRoute(): [Route, (next: Route) => void] {
+  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
+  useEffect(() => {
+    const onHash = () => setRoute(parseRoute(window.location.hash));
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  const go = useCallback((next: Route) => {
+    const hash = formatRoute(next);
+    if (window.location.hash !== hash) window.location.hash = hash;
+    else setRoute(next);
+  }, []);
+  return [route, go];
+}
+
+export function App() {
+  const [session, setSession] = useState<Session>({ status: "loading" });
+  const check = useCallback(() => {
+    setSession({ status: "loading" });
+    getMe()
+      .then((me) => setSession({ status: "ready", me }))
+      .catch((e: unknown) => setSession({ status: isUnauthorized(e) ? "anonymous" : "failed" }));
+  }, []);
+  useEffect(check, [check]);
+  const signedOut = useCallback(() => setSession({ status: "anonymous" }), []);
+
+  if (session.status === "loading") return null;
+  if (session.status !== "ready")
+    return (
+      <>
+        <style href="rl-login" precedence="default">
+          {loginCss}
+        </style>
+        <LoginPage href={loginUrl} failed={session.status === "failed"} onRetry={check} />
+      </>
+    );
+  return <Signed me={session.me} onSignedOut={signedOut} />;
+}
+
+function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
+  const [route, go] = useRoute();
+  const state = useBoard(onSignedOut);
+  const [toast, showToast] = useToast();
+  const { board } = state;
+  const milestones = board?.milestones ?? [];
+  const openMilestones = milestones.filter((m) => m.state === "open");
+  const issue = route.issue === null ? undefined : board?.issues.find((i) => i.number === route.issue);
+
+  const ws = useWorkArea({
+    tabs: [
+      {
+        id: "issue",
+        title: route.issue === null ? t.issue : `#${route.issue}${issue ? ` ${issue.title}` : ""}`,
+        icon: InboxIcon,
+        content: (
+          <IssuePanel number={route.issue} stamp={issue?.updatedAt} me={me} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} showToast={showToast} />
+        ),
+      },
+    ],
+    defaultTabs: ["issue"],
+    newTab: false,
+  });
+
+  // The panel follows the address: an issue reached by its link opens it, leaving the issue closes it
+  const shownIssue = useRef(route.issue);
+  useEffect(() => {
+    if (shownIssue.current === route.issue) return;
+    shownIssue.current = route.issue;
+    if (route.issue !== null) ws.show("issue");
+    else ws.state.close("p:issue");
+  });
+
+  useShellFit();
+
+  const signOut = () => {
+    logout(me.csrfToken)
+      .catch(() => {})
+      .finally(onSignedOut);
+  };
+  const account = <Account me={me} onSignOut={signOut} />;
+
+  const pending = board ? board.issues.filter((i) => !i.isEpic && needsDecision(i)).length : 0;
+  const nav: ShellNavItem[] = [
+    { label: t.board, icon: Layers01Icon, count: pending || undefined },
+    { label: t.milestones, icon: CubeIcon },
+    { label: t.dashboard, icon: Analytics01Icon },
+  ];
+  const groups: ShellGroup[] = [{ label: t.milestones, items: openMilestones.map((m) => ({ label: m.title, icon: CubeIcon })), empty: t.milestonesEmptyTitle }];
+  const activeMilestone = route.page === "board" && typeof route.milestone === "number" ? milestones.find((m) => m.number === route.milestone) : undefined;
+  const active = route.page === "milestones" ? t.milestones : route.page === "dashboard" ? t.dashboard : (activeMilestone?.title ?? t.board);
+
+  const navigate = (label: string) => {
+    // Changing the filter keeps the issue that is open in the panel
+    const issue = route.page === "board" ? route.issue : null;
+    if (label === t.board) go({ page: "board", issue, milestone: null });
+    else if (label === t.milestones) go({ page: "milestones", issue: null, milestone: null });
+    else if (label === t.dashboard) go({ page: "dashboard", issue: null, milestone: null });
+    else {
+      const m = openMilestones.find((x) => x.title === label);
+      if (m) go({ page: "board", issue, milestone: m.number });
+    }
+  };
+
+  const repo = board?.repo ?? me.repo;
+  return (
+    <AppShell
+      className="rl-app"
+      active={active}
+      nav={nav}
+      groups={groups}
+      workspace={t.app}
+      workspaceMeta={repo}
+      sideCards={false}
+      onNavigate={navigate}
+      workArea={route.page === "board" ? ws : undefined}
+      panelTitle={t.issue}
+      panelWidth={{ default: 480, min: 360, max: 720 }}
+      defaultPanelOpen={route.issue !== null}
+    >
+      <style href="rl-board" precedence="default">
+        {css}
+      </style>
+      {route.page === "milestones" ? (
+        <MilestonesPage repo={repo} milestones={milestones} loading={!board && !state.failed} account={account} onOpen={(n) => go({ page: "board", issue: null, milestone: n })} />
+      ) : route.page === "dashboard" ? (
+        <DashboardPage repo={repo} account={account} />
+      ) : (
+        <BoardPage
+          state={state}
+          milestone={route.milestone}
+          onMilestone={(m) => go({ ...route, page: "board", milestone: m })}
+          opened={ws.state.tabs.length > 0 ? route.issue : null}
+          onOpen={(n) => {
+            go({ page: "board", issue: n, milestone: route.milestone });
+            ws.show("issue");
+          }}
+          account={account}
+        />
+      )}
+      {toast}
+    </AppShell>
+  );
+}
