@@ -108,7 +108,7 @@ export function subscribe(onVersion: (version: string) => void, onState: (open: 
   };
 }
 
-export type Dashboard = Record<
+export type Dashboard = { reports?: import("./reports.ts").Reports } & Record<
   "runs" | "prs" | "issues" | "scores" | "resolutionRate" | "totalCost" | "costPerResolution" |
   "ciRework" | "toolErrors" | "turns" | "turnCap", number | null
 >;

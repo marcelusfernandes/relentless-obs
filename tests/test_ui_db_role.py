@@ -376,10 +376,17 @@ class PgRoleTests(unittest.TestCase):
             "('dash-s3', 'x', '', 'dash-t2'), ('dash-s4', 'x', 'DASH/OTHER#1', NULL)")
         try:
             store = self.store()
-            self.assertEqual(build_dashboard(store.dashboard('DASH/REPO')), {
+            result = build_dashboard(store.dashboard('DASH/REPO'))
+            reports = result.pop('reports')
+            self.assertEqual([r['number'] for r in reports['pullRequests']], [1])
+            self.assertEqual([r['number'] for r in reports['byIssue']], [1, 2, 3])
+            self.assertEqual(reports['byIssue'][0]['related'], [1])
+            self.assertEqual(result, {
                 'runs': 3, 'prs': 1, 'issues': 1, 'scores': 2, 'resolutionRate': 66.7, 'totalCost': 1.75,
                 'costPerResolution': 0.88, 'ciRework': 3, 'toolErrors': 3, 'turns': 55, 'turnCap': 1})
-            self.assertEqual(build_dashboard(store.dashboard('DASH/EMPTY')), {
+            empty = build_dashboard(store.dashboard('DASH/EMPTY'))
+            self.assertEqual(empty.pop('reports'), {'pullRequests': [], 'byIssue': [], 'agents': [], 'tools': [], 'lastIngest': None})
+            self.assertEqual(empty, {
                 'runs': 0, 'prs': 0, 'issues': 1, 'scores': 0, 'resolutionRate': None, 'totalCost': None,
                 'costPerResolution': None, 'ciRework': 0, 'toolErrors': 0, 'turns': 0, 'turnCap': 0})
             self.assertEqual(store.dashboard('NOBODY/REPO'), {})
@@ -399,6 +406,29 @@ class PgRoleTests(unittest.TestCase):
             self.stack_sql("DELETE FROM runs WHERE repo LIKE 'DASH/%'", "DELETE FROM issues WHERE repo LIKE 'DASH/%'",
                            "DELETE FROM prs WHERE repo LIKE 'DASH/%'", "DELETE FROM traces WHERE trace_id LIKE 'dash-%'",
                            "DELETE FROM scores WHERE score_id LIKE 'dash-%'")
+
+    def test_delivery_isolates_batches_roles_and_tools(self):
+        self.stack_sql(
+            "INSERT INTO runs (session_id,repo,issue_number) VALUES ('T/A#2','T/A',2), ('T/B#2','T/B',2)",
+            "INSERT INTO prs (repo,pr_number,head_ref,merged) VALUES ('T/A',7,'relentless/issue-2-ui',true), "
+            "('T/A',8,'relentless/20',false), ('T/B',9,'relentless/2',true)",
+            "INSERT INTO ingest_log (repo,observations) VALUES ('T/A',31),('T/B',55)",
+            "INSERT INTO tool_usage VALUES ('T/A#2','read',12,2), ('T/B#2','read',100,10)",
+            "INSERT INTO agent_stats (session_id,agent_role,agent_id,cost) VALUES "
+            "('T/A#2','qa','legacy:qa',1), ('T/A#2','qa','a',3), ('T/B#2','qa','b',5)")
+        try:
+            report = self.store().dashboard('T/A')['reports']
+            self.assertEqual(report['byIssue'][0]['related'], [7])
+            self.assertEqual([p['number'] for p in report['pullRequests']], [8, 7])
+            self.assertEqual(report['pullRequests'][1]['state'], 'merged')
+            self.assertEqual(report['tools'], [{'name':'read', 'calls':12, 'errors':2}])
+            self.assertEqual(report['lastIngest']['observations'], 31)
+            self.assertEqual([(x['agents'],x['cost']) for x in report['agents']], [(1,4)])
+            json.dumps(report)
+        finally:
+            self.stack_sql("DELETE FROM agent_stats WHERE session_id LIKE 'T/%'", "DELETE FROM tool_usage WHERE session_id LIKE 'T/%'",
+                           "DELETE FROM ingest_log WHERE repo LIKE 'T/%'", "DELETE FROM prs WHERE repo LIKE 'T/%'",
+                           "DELETE FROM runs WHERE repo LIKE 'T/%'")
 
     def test_listen_works_for_the_ui_role(self):
         store = self.store()

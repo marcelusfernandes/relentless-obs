@@ -333,6 +333,11 @@ Reads the configured repository's aggregate row in `ui_dashboard`. The response
 has counts for `runs`, `prs`, `issues`, `scores`, `ciRework`, `toolErrors`, `turns`
 and `turnCap`, plus `resolutionRate` in percent and `totalCost` and
 `costPerResolution` in USD. Missing rates or costs are null.
+After the first collection, `reports` adds the repository's `pullRequests` (newest
+number first), `byIssue` run outcomes, top 15 `tools` by calls, `agents` by cost,
+and `lastIngest` (batch timestamp and source counts, or null). Batch counts
+include the full Langfuse input, while overview scores are repository-specific.
+The server reads a projection via `ui_delivery`, without raw trace or score access.
 
 ### `POST api/issues/{number}/decide`
 

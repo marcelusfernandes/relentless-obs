@@ -5,7 +5,7 @@ timeline, and a comment box. It talks to the `ui` service of this repo through
 [`docs/board-ui/api-contract.md`](../../docs/board-ui/api-contract.md) and to
 nothing else. It holds no secret and no data of its own.
 
-Dashboard shows aggregate delivery data. An open blocked issue awaiting
+Dashboard shows pull requests, delivery metrics, per-issue results, role and tool statistics and the latest collection. An open blocked issue awaiting
 a human decision has a one-click action independent of the comment draft.
 
 ## Run it
@@ -51,7 +51,7 @@ never be deployed and is not part of `dist/`.
 | `src/relentless/strings.ts` | Every sentence the UI shows, in one file |
 | `src/relentless/board.tsx` | Board page |
 | `src/relentless/issue-panel.tsx` | Issue panel: facts, description, timeline, comment box. It opens over the board from the right (the shell's work area as a drawer, styled in the last block of `styles.ts`); Escape closes it. A comment being written is kept per issue, in memory only, until it is sent or the person signs out or reloads. The panel never covers the sidebar or the last 284 px of the board, and the bar, the filters and the notice step aside by what it covers |
-| `src/relentless/pages.tsx` | Milestones, Dashboard placeholder, sign-in page, sign-out page, account menu |
+| `src/relentless/pages.tsx` | Milestones, sign-in page, sign-out page, account menu |
 | `src/relentless/styles.ts` | Styles of our own screens, built on the shell's variables |
 | `src/relentless/shell-fit.ts` | Fits the shell from outside: switches off its sample menus and search, sets the limits of its two drag handles to the width of the moment, never lets the panel open empty (see Known gaps) |
 | `src/relentless/marks.tsx` | State mark, initials avatar, label badges |

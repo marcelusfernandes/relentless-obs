@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS board_signal (
 # ui_db_role.py --audit and --restrict-public are the pre-deploy step for that.
 UI_ROLE = 'obs_ui'
 # ui_dashboard is a view of aggregates over runs, prs, issues and scores (ingest/ingest.py).
-UI_READ_TABLES = ('issues', 'prs', 'milestones', 'ingest_log', 'board_signal', 'ui_dashboard')
+UI_READ_TABLES = ('issues', 'prs', 'milestones', 'ingest_log', 'board_signal', 'ui_dashboard', 'ui_delivery')
 UI_CONNECTION_LIMIT = 30
 UI_ROLE_SETTINGS = ('default_transaction_read_only=on', 'statement_timeout=10s', 'idle_in_transaction_session_timeout=30s')
 UI_ROLE_LOCK = "hashtext('obs_ui_role')"
