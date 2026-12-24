@@ -58,8 +58,10 @@ export async function postComment(number: number, body: string, csrfToken: strin
   return ((await res.json()) as { item: TimelineItem }).item;
 }
 
+/** Ends the session. Only `204` says it ended; any other answer, a `200` from a proxy included, is a failure. */
 export async function logout(csrfToken: string): Promise<void> {
-  await call("auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrfToken } });
+  const res = await call("auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrfToken } });
+  if (res.status !== 204) throw new ApiError(res.status, `http_${res.status}`);
 }
 
 /** How long to wait before opening the event stream again after the browser gave up on it. */
