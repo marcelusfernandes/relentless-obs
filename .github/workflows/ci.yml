@@ -7,7 +7,9 @@ permissions:
   contents: read
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    # Pinned: the role test of the board ui needs Postgres 16 server binaries, which Ubuntu 24.04 (noble)
+    # carries. ubuntu-latest moved to a release without the postgresql-16 package.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
