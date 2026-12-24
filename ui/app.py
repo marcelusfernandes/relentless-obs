@@ -33,6 +33,7 @@ import time
 import urllib.parse
 
 from ui import board as boardmod
+from ui.dashboard import build_dashboard
 from ui.github import GitHubError, NotFound, account_id, comment_item, person, timeline_item
 from ui.sessions import session_life
 
@@ -42,6 +43,7 @@ MAX_COMMENT_CHARS = 65536
 MAX_BODY_BYTES = 512 * 1024
 KEEPALIVE_SECONDS = 20
 ISSUE_PATH = re.compile(r'^/api/issues/([1-9][0-9]{0,9})$')
+DECIDE_PATH = re.compile(r'^/api/issues/([1-9][0-9]{0,9})/decide$')
 COMMENT_PATH = re.compile(r'^/api/issues/([1-9][0-9]{0,9})/comments$')
 MAX_ISSUE_NUMBER = 2 ** 31 - 1
 ACCESS_RECHECK_SECONDS = 60
@@ -292,6 +294,8 @@ class App:
         self.sessions = sessions
         self.broadcaster = broadcaster or Broadcaster()
         self.keepalive_seconds = keepalive_seconds
+        self._deciding = set()
+        self._decision_lock = threading.Lock()
         self._streams = threading.BoundedSemaphore(config.max_streams)
         self.missing = config.missing()
 
@@ -542,10 +546,15 @@ class App:
                 return self._board(headers)
             if route == '/api/events':
                 return self._events(raw)
+            if route == '/api/dashboard':
+                return json_response(200, build_dashboard(self.store.dashboard(self.config.repo)))
             match = ISSUE_PATH.match(route)
             if match and int(match.group(1)) <= MAX_ISSUE_NUMBER:
                 return self._issue(int(match.group(1)))
         if method == 'POST':
+            match = DECIDE_PATH.fullmatch(route)
+            if match and int(match.group(1)) <= MAX_ISSUE_NUMBER:
+                return self._decide(raw, session, int(match.group(1)))
             match = COMMENT_PATH.match(route)
             if match and int(match.group(1)) <= MAX_ISSUE_NUMBER:
                 return self._comment(raw, session, int(match.group(1)), body)
@@ -627,6 +636,37 @@ class App:
             'timelineTruncated': truncated,
         }
         return json_response(200, payload)
+
+    def _decide(self, raw, session, number):
+        # One live transition per issue. Never use the cached card as authorization.
+        with self._decision_lock:
+            if number in self._deciding:
+                return error(409, 'decision_in_progress')
+            self._deciding.add(number)
+        try:
+            try:
+                issue = self.github.issue(number)
+            except NotFound:
+                return error(404, 'not_found')
+            except GitHubError:
+                return error(502, 'github_unavailable')
+            labels = [x['name'] for x in issue.get('labels') or []
+                      if isinstance(x, dict) and isinstance(x.get('name'), str)]
+            if (issue.get('number') != number or issue.get('state') != 'open'
+                    or boardmod.derive_column(labels)[0] != 'blocked'
+                    or 'human:pending' not in labels or 'human:decided' in labels):
+                return error(409, 'not_pending')
+            try:
+                self.github.mark_decided(number, session.token)
+            except GitHubError as err:
+                if err.status == 401:
+                    self.sessions.drop(raw)
+                    return error(401, 'unauthorized')
+                return error(502, 'decision_unconfirmed')
+            return json_response(200, {'number': number, 'decided': True})
+        finally:
+            with self._decision_lock:
+                self._deciding.discard(number)
 
     def _comment(self, raw, session, number, body):
         if len(body or b'') > MAX_BODY_BYTES:

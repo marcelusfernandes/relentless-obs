@@ -5,7 +5,7 @@
  * (comments.ts), until the comment is sent or the person signs out. So another card or Escape never drops the words,
  * and an answer that comes back late shows on its own issue only.
  * The activity list and the reply box follow the issue view of the affectUI `kanban` screen.
- * Text from GitHub is always drawn as text – never as HTML.
+ * The description uses Markdown. Raw HTML is never injected.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Alert02Icon, ArrowUp02Icon, GitPullRequestIcon, LinkSquare02Icon, Refresh01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
@@ -14,7 +14,9 @@ import { Button } from "@/components/ui/button-clean";
 import { EmptyState, Icon, Loading, Skeleton } from "@/components/ui/app-shell";
 import { ApiError, getIssue, isUnauthorized } from "./api.ts";
 import type { Comments } from "./comments.ts";
-import { markersOf, needsDecision, otherLabels, relativeTime, safeGitHubUrl } from "./logic.ts";
+import { Decision } from "./decision.tsx";
+import { Description } from "./description.tsx";
+import { canDecide, markersOf, needsDecision, otherLabels, relativeTime, safeGitHubUrl } from "./logic.ts";
 import { AnomalyBadge, Avatar, Marker, StateMark } from "./marks.tsx";
 import { ciText, columnLabel, eventText, prStateText, t } from "./strings.ts";
 import type { IssueDetail, Milestone, TimelineItem } from "./types.ts";
@@ -70,6 +72,7 @@ function Entry({ item, now }: { item: TimelineItem; now: number }) {
 }
 
 export type IssuePanelProps = {
+  csrfToken: string;
   /** The issue to show – nothing is open without it */
   number: number | null;
   /** Changes when the board saw the issue change – the panel then reads it again */
@@ -83,7 +86,7 @@ export type IssuePanelProps = {
   comments: Comments;
 };
 
-export function IssuePanel({ number, stamp, milestones, now, onUnauthorized, onClose, comments }: IssuePanelProps) {
+export function IssuePanel({ csrfToken, number, stamp, milestones, now, onUnauthorized, onClose, comments }: IssuePanelProps) {
   const [issue, setIssue] = useState<IssueDetail | null>(null);
   const [error, setError] = useState<"gone" | "failed" | null>(null);
   // A later read failed: the issue on screen is the last good one, and the panel says so
@@ -207,7 +210,8 @@ export function IssuePanel({ number, stamp, milestones, now, onUnauthorized, onC
   const markers = markersOf(issue.labels);
   const labels = otherLabels(issue.labels);
   const milestone = milestones.find((m) => m.number === issue.milestone);
-  const body = issue.body?.trim() ?? "";
+  const body = issue.body ?? "";
+  const collapsible = body.length > 600 || body.split("\n").length > 16;
 
   return (
     <div className="rl-panel" aria-label={`${t.issue} #${issue.number}`}>
@@ -231,13 +235,24 @@ export function IssuePanel({ number, stamp, milestones, now, onUnauthorized, onC
         </p>
       )}
       {(markers.length > 0 || issue.anomaly || issue.state === "closed") && (
-        <span className="rl-panel__marks">
+        <div className="rl-panel__marks">
           {issue.state === "closed" && <Badge tone="neutral">{t.closed}</Badge>}
           {issue.anomaly && <AnomalyBadge anomaly={issue.anomaly} />}
           {markers.map((m) => (
             <Marker key={m} label={m} />
           ))}
-        </span>
+          {canDecide(issue) && (
+            <Decision key={issue.number} number={issue.number} csrfToken={csrfToken}
+              disabled={stale || sending} onUnauthorized={onUnauthorized}
+              onRefresh={() => setRound(r => r + 1)} />
+          )}
+        </div>
+      )}
+      {!canDecide(issue) && needsDecision(issue) && !issue.labels.includes("human:decided") && (
+        <p className="rl-warning" role="note">
+          <Icon icon={Alert02Icon} size={15} />
+          <span>{t.pendingWarning}</span>
+        </p>
       )}
 
       <dl className="rl-panel__facts">
@@ -279,12 +294,12 @@ export function IssuePanel({ number, stamp, milestones, now, onUnauthorized, onC
 
       <section className="rl-panel__section" aria-label={t.description}>
         <h3>{t.description}</h3>
-        {body ? (
+        {body.trim() ? (
           <>
-            <p className="rl-panel__body" data-long={long || undefined}>
-              {body}
-            </p>
-            {(body.length > 600 || body.split("\n").length > 10) && (
+            <div className="rl-description" data-folded={collapsible && !long || undefined}>
+              <Description body={body} url={issue.url} />
+            </div>
+            {collapsible && (
               <button type="button" className="rl-panel__more" aria-expanded={long} onClick={() => setLong((v) => !v)}>
                 {long ? t.showLess : t.showMore}
               </button>
@@ -311,12 +326,6 @@ export function IssuePanel({ number, stamp, milestones, now, onUnauthorized, onC
           </p>
         )}
 
-        {needsDecision(issue) && (
-          <p className="rl-warning" role="note">
-            <Icon icon={Alert02Icon} size={15} />
-            <span>{t.pendingWarning}</span>
-          </p>
-        )}
         <div className="rl-reply">
           <textarea
             ref={box}

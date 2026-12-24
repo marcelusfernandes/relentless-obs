@@ -3,10 +3,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Analytics01Icon, CubeIcon, InboxIcon, Layers01Icon } from "@hugeicons/core-free-icons";
 import { AppShell, useWorkArea, type ShellGroup, type ShellNavItem } from "@/components/ui/app-shell";
 import { getMe, isUnauthorized, loginUrl, logout } from "@/relentless/api.ts";
+import { DashboardPage } from "@/relentless/dashboard.tsx";
 import { BoardPage } from "@/relentless/board.tsx";
 import { IssuePanel } from "@/relentless/issue-panel.tsx";
 import { formatRoute, needsDecision, parseRoute, type Route } from "@/relentless/logic.ts";
-import { Account, DashboardPage, LoginPage, MilestonesPage, SignOutPage } from "@/relentless/pages.tsx";
+import { Account, LoginPage, MilestonesPage, SignOutPage } from "@/relentless/pages.tsx";
 import { usePanelNeverEmpty, useShellFit, useShellRoom } from "@/relentless/shell-fit.ts";
 import { t } from "@/relentless/strings.ts";
 import { css, loginCss } from "@/relentless/styles.ts";
@@ -91,7 +92,7 @@ function Signed({ me, onSignedOut, onSignOut }: { me: Me; onSignedOut: () => voi
         title: route.issue === null ? t.issue : `#${route.issue}${issue ? ` ${issue.title}` : ""}`,
         icon: InboxIcon,
         content: (
-          <IssuePanel number={route.issue} stamp={issue?.updatedAt} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} comments={comments} />
+          <IssuePanel csrfToken={me.csrfToken} number={route.issue} stamp={issue?.updatedAt} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} comments={comments} />
         ),
       },
     ],
@@ -168,7 +169,7 @@ function Signed({ me, onSignedOut, onSignOut }: { me: Me; onSignedOut: () => voi
       {route.page === "milestones" ? (
         <MilestonesPage repo={repo} milestones={milestones} loading={!board && !state.failed} account={account} onOpen={(n) => go({ page: "board", issue: null, milestone: n })} />
       ) : route.page === "dashboard" ? (
-        <DashboardPage repo={repo} account={account} />
+        <DashboardPage repo={repo} account={account} onUnauthorized={onSignedOut} lastIngest={board?.lastIngestAt} />
       ) : (
         <BoardPage
           state={state}
