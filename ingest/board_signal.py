@@ -51,14 +51,18 @@ def cache_lacks_milestone(cache):
 
 
 def fetch_milestones(api, repo):
-    """Every milestone (open and closed). `api(path)` returns parsed JSON."""
+    """Every milestone (open and closed). `api(path)` returns parsed JSON.
+
+    Raises RuntimeError when MAX_PAGES full pages came back: the caller then
+    keeps the stored rows instead of deleting the ones past the cut.
+    """
     out = []
     for page in range(1, MAX_PAGES + 1):
         rows = api('repos/%s/milestones?state=all&per_page=%d&page=%d' % (repo, PAGE_SIZE, page)) or []
         out.extend(r for r in rows if isinstance(r, dict))
         if len(rows) < PAGE_SIZE:
-            break
-    return out
+            return out
+    raise RuntimeError('milestone list longer than %d pages' % MAX_PAGES)
 
 
 def milestone_rows(repo, milestones):

@@ -4,6 +4,7 @@ token expiry required, and ended sessions swept without a new request. No networ
 """
 import json
 import threading
+import time
 import unittest
 
 from ui import app as appmod
@@ -284,6 +285,118 @@ class RecheckTests(unittest.TestCase):
         self.app.sessions.drop(raw)
         self.assertEqual(self.app._access(raw, session).status, 401)
         self.assertEqual(self.checks(), 0)
+
+
+class DeadlineTests(unittest.TestCase):
+    """24/12 review, security and QA: the grace is measured when the failure is known, the
+    next attempt counts from that failure, the clock and the session are read again after
+    the call, and ACCESS_WAIT_SECONDS bounds every request, the one that started the check too."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.app, self.store, self.http = make_app(clock=self.clock, keepalive_seconds=0.01)
+        self.cookies, _csrf = sign_in(self.app)
+        self.t0 = self.clock.now
+        self.raw = self.cookies['Cookie'].split('=', 1)[1]
+        self.calls = 0
+
+    def failing_after(self, seconds):
+        def call(_token):
+            self.calls += 1
+            self.clock.now += seconds
+            raise ghmod.GitHubError(0, 'GET repo')
+        self.app.github.repo_access = call
+
+    def board(self):
+        return self.app.handle('GET', '/api/board', self.cookies)
+
+    def test_failure_known_after_the_grace_is_503_and_reads_nothing(self):
+        """QA step: check starts at 297 s, the communication failure comes 5 s later."""
+        for start, took in ((297, 5), (299, 12)):
+            with self.subTest(start=start, took=took):
+                self.setUp()
+                self.failing_after(took)
+                self.clock.now = self.t0 + start
+                reads = len(self.store.calls)
+                response = self.board()
+                self.assertEqual(response.status, 503)
+                self.assertEqual(response.json()['error'], 'github_unavailable')
+                self.assertEqual(len(self.store.calls), reads)
+                self.assertEqual(self.app.sessions.count(), 1)
+
+    def test_failure_known_inside_the_grace_is_served(self):
+        self.failing_after(5)
+        self.clock.now = self.t0 + 250
+        self.assertEqual(self.board().status, 200)
+        self.assertEqual(self.calls, 1)
+
+    def test_next_attempt_counts_from_the_failure(self):
+        self.failing_after(8)
+        self.clock.now = self.t0 + appmod.ACCESS_RECHECK_SECONDS  # due at 60 s, fails at 68 s
+        self.assertEqual(self.board().status, 200)
+        self.assertEqual(self.calls, 1)
+        self.clock.now = self.t0 + 75   # 15 s after the start, 7 s after the failure
+        self.assertEqual(self.board().status, 200)
+        self.assertEqual(self.calls, 1)
+        self.clock.now = self.t0 + 68 + appmod.ACCESS_RETRY_SECONDS
+        self.assertEqual(self.board().status, 200)
+        self.assertEqual(self.calls, 2)
+
+    def test_session_ended_during_the_call_is_401(self):
+        def call(_token):
+            self.app.sessions.drop(self.raw)  # signed out in another tab while GitHub answered
+            return 'ok'
+        self.app.github.repo_access = call
+        self.clock.now += appmod.ACCESS_RECHECK_SECONDS
+        reads = len(self.store.calls)
+        response = self.board()
+        self.assertEqual(response.status, 401)
+        self.assertEqual(len(self.store.calls), reads)
+
+    def test_total_deadline_holds_for_the_request_that_started_the_check(self):
+        """QA step: the access answer is late; the initiator and a waiter both get 503 in time."""
+        release = threading.Event()
+        started = threading.Event()
+
+        def call(_token):
+            self.calls += 1
+            started.set()
+            release.wait(5)
+            return 'ok'
+        self.app.github.repo_access = call
+        self.clock.now += appmod.ACCESS_RECHECK_SECONDS
+        saved = appmod.ACCESS_WAIT_SECONDS
+        appmod.ACCESS_WAIT_SECONDS = 0.2
+        results, elapsed = {}, {}
+
+        def run(key):
+            began = time.monotonic()
+            results[key] = self.board()
+            elapsed[key] = time.monotonic() - began
+        reads = len(self.store.calls)
+        try:
+            first = threading.Thread(target=run, args=('initiator',))
+            first.start()
+            self.assertTrue(started.wait(5))
+            second = threading.Thread(target=run, args=('waiter',))
+            second.start()
+            first.join(5)
+            second.join(5)
+        finally:
+            appmod.ACCESS_WAIT_SECONDS = saved
+        for key in ('initiator', 'waiter'):
+            self.assertEqual(results[key].status, 503, key)
+            self.assertEqual(results[key].json()['error'], 'github_unavailable')
+            self.assertLess(elapsed[key], 2, key)
+        self.assertEqual(len(self.store.calls), reads)
+        release.set()
+        session = self.app.sessions.get(self.raw)
+        for _ in range(100):
+            if session.check is None:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.board().status, 200)
+        self.assertEqual(self.calls, 1)
 
 
 class ExpiryTests(unittest.TestCase):

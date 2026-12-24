@@ -22,6 +22,7 @@ jobs:
           bash -n ingest/run_ingest.sh
           bash -n ingest/infra/user-data.sh
           bash -n ingest/infra/deploy-pull.sh
+          bash -n ingest/infra/deploy-core.sh
           bash -n ingest/infra/render-env.sh
           bash -n ingest/infra/backup-db.sh
           bash -n ingest/infra/row-counts.sh

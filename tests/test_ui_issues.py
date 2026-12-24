@@ -143,6 +143,20 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(response.status, 401)
         self.assertEqual(self.app.handle('GET', '/api/me', self.cookies).status, 401)
 
+    def test_read_token_refused_before_commenting_is_502_and_keeps_the_session(self):
+        """24/12 review: the service's read token failing says nothing about the person's sign-in."""
+        for status in (401, 403, 500):
+            with self.subTest(status=status):
+                self.http.overrides[('GET', r'/issues/142$')] = (status, {}, b'{}')
+                response = self.post({'body': 'hi'})
+                self.assertEqual(response.status, 502)
+                self.assertEqual(response.json()['error'], 'github_unavailable')
+                self.assertEqual(response.json()['message'], 'GitHub did not answer. Try again.')
+                self.assertEqual(self.app.handle('GET', '/api/me', self.cookies).status, 200)
+        self.assertEqual(self.http.calls_to('POST', '/comments'), [])
+        read = self.http.calls_to('GET', '/issues/142')[-1]
+        self.assertEqual(read['headers']['Authorization'], 'Bearer ' + READ_TOKEN)
+
     def test_github_refusal_is_502(self):
         self.http.overrides[('POST', r'/comments$')] = (403, {}, b'{}')
         response = self.post({'body': 'hi'})

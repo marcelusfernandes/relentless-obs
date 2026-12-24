@@ -3,6 +3,7 @@
 Created with IF NOT EXISTS so an existing Postgres volume picks them up
 without a re-init. The Metabase init script does not create these.
 """
+import sys
 
 EXTRA_SCHEMA = """
 CREATE TABLE IF NOT EXISTS refresh_requests (
@@ -93,10 +94,14 @@ CREATE TABLE IF NOT EXISTS board_signal (
 #    another database (Metabase's included), no owned objects, no executable SECURITY
 #    DEFINER function, no foreign server, no large object.
 # Two modes:
-# - service (every migration, inside the service's transaction): skips when another
-#   transaction holds the lock or when the connection cannot manage roles. When the
-#   check fails, the role loses LOGIN and its sessions end; a WARNING names the
-#   problems. A migration never fails because of this role.
+# - service (check_ui_role, after every service's migration, in its own transaction):
+#   skips when another transaction holds the lock or when the connection cannot
+#   manage roles. When the check fails, the role loses LOGIN and its sessions end;
+#   a WARNING names the problems. Privileges obs_ui passed on to other roles (a
+#   REVOKE that would need CASCADE, SQLSTATE 2BP01) are left in place and count as
+#   a problem. If the block itself errors, sign-in is turned off in a separate,
+#   verified statement. The common migration (apply_extra_schema), the webhook and
+#   the ingest never fail because of this role (A12).
 # - deploy (ingest/infra/ui_db_role.py on the host): waits for the lock and raises
 #   "obs_ui refused: <problems>" instead, so the transaction that would give the role
 #   LOGIN rolls back and deploy-pull.sh does not start the ui.
@@ -260,7 +265,8 @@ _SERVICE = {
     RAISE NOTICE 'obs_ui role skipped: another transaction is applying it';
     RETURN;
   END IF;""" % UI_ROLE_LOCK,
-    'restrict_handler': """EXCEPTION WHEN insufficient_privilege THEN
+    'restrict_handler': """EXCEPTION WHEN insufficient_privilege OR SQLSTATE '2BP01' THEN
+    -- Never CASCADE: other roles' privileges stay. The check below finds what is left.
     RAISE WARNING 'obs_ui restrictions not applied: %%', SQLERRM;
     SELECT oid INTO rid FROM pg_roles WHERE rolname = '%s';
     IF rid IS NULL THEN
@@ -280,7 +286,8 @@ _SERVICE = {
 _DEPLOY = {
     'cannot_manage': "RAISE EXCEPTION '%s: this connection cannot manage roles';" % UI_REFUSED,
     'lock': 'PERFORM pg_advisory_xact_lock(%s);' % UI_ROLE_LOCK,
-    'restrict_handler': '',
+    'restrict_handler': """EXCEPTION WHEN SQLSTATE '2BP01' THEN
+    RAISE EXCEPTION '%s: it granted its privileges on to other roles; revoke those grants by hand (%%)', SQLERRM;""" % UI_REFUSED,
     'on_problems': "RAISE EXCEPTION '%s: %%', array_to_string(problems, ', ');" % UI_REFUSED,
 }
 
@@ -321,14 +328,89 @@ def ui_role_sql(wait=False):
 
 UI_ROLE_SQL = ui_role_sql()
 
+# Services only, when the role block itself failed: no lock (it must not wait), two
+# committed statements like UI_LOGIN_OFF_SQL, then a read-back.
+UI_SERVICE_LOGIN_OFF = (
+    "DO $obs_ui_off$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%(role)s' AND rolcanlogin) THEN "
+    "ALTER ROLE %(role)s NOLOGIN; END IF; END $obs_ui_off$" % {'role': UI_ROLE},
+    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '%s' AND pid <> pg_backend_pid()" % UI_ROLE,
+)
+UI_CAN_LOGIN_SQL = "SELECT rolcanlogin FROM pg_roles WHERE rolname = '%s'" % UI_ROLE
+
 
 def apply_extra_schema(cur):
-    """psycopg2 executes one statement at a time. The role block is one statement.
+    """The common migration only. psycopg2 executes one statement at a time.
 
-    EXTRA_SCHEMA is split on ';', so its comments must not contain one.
+    EXTRA_SCHEMA is split on ';', so its comments must not contain one. The obs_ui
+    role is not touched here (see check_ui_role).
     """
     for stmt in EXTRA_SCHEMA.split(';'):
         sql = stmt.strip()
         if sql:
             cur.execute(sql)
-    cur.execute(UI_ROLE_SQL)
+
+
+def _stderr(msg):
+    sys.stderr.write(msg + '\n')
+
+
+def _error_code(exc):
+    return getattr(exc, 'pgcode', None) or type(exc).__name__
+
+
+def ui_login_off(conn, log=_stderr):
+    """Turn obs_ui sign-in off and end its sessions, then read it back. Never raises.
+
+    Returns True when obs_ui cannot sign in afterwards (or does not exist)."""
+    try:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute(UI_SERVICE_LOGIN_OFF[0])
+        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute(UI_SERVICE_LOGIN_OFF[1])
+            cur.execute(UI_CAN_LOGIN_SQL)
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        log('obs_ui sign-in could not be turned off (%s); the deploy check keeps the ui stopped' % _error_code(exc))
+        return False
+    if row and row[0]:
+        log('obs_ui sign-in is still on after turning it off')
+        return False
+    log('obs_ui sign-in is off')
+    return True
+
+
+def check_ui_role(conn, log=_stderr):
+    """The obs_ui block (service mode) in its own transaction. Never raises.
+
+    Call it after the caller's migration has committed. A failure here leaves the
+    migration, the webhook and the ingest alone; the block's own WARNINGs are
+    logged. When the block errors, sign-in is turned off and checked instead.
+    Returns True when the block ran without error.
+    """
+    seen = set(conn.notices)
+    try:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute(UI_ROLE_SQL)
+        conn.commit()
+        ok = True
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        log('obs_ui role check failed (%s); turning its sign-in off' % _error_code(exc))
+        ok = False
+    for notice in conn.notices:
+        if notice not in seen and 'obs_ui' in notice:
+            log(notice.strip())
+    if not ok:
+        ui_login_off(conn, log)
+    return ok

@@ -3,7 +3,7 @@ import json
 import unittest
 
 from ingest import board_signal
-from ui.app import BoardWatcher
+from ui.app import BoardWatcher, StoreUnavailable
 from ui_fakes import REPO, Clock, make_app, sign_in
 
 
@@ -53,6 +53,26 @@ class EventTests(unittest.TestCase):
         version = parse_event(next(stream))
         self.assertNotEqual(version, first)
         self.assertEqual(version, self.board_version())
+        stream.close()
+
+    def test_signal_is_handled_again_when_reading_the_board_failed(self):
+        """24/12 review: the signal counts as handled only once its version is published."""
+        stream = self.open_stream()
+        first = parse_event(next(stream))
+        self.assertTrue(ingest_run(self.store, 'state:done'))
+        real = self.app.current_version
+
+        def down():
+            raise StoreUnavailable()
+        self.app.current_version = down
+        with self.assertRaises(StoreUnavailable):
+            self.watcher.check_once()
+        self.app.current_version = real
+        self.assertTrue(self.watcher.check_once())
+        version = parse_event(next(stream))
+        self.assertNotEqual(version, first)
+        self.assertEqual(version, self.board_version())
+        self.assertFalse(self.watcher.check_once())
         stream.close()
 
     def test_no_event_after_ingest_without_change(self):

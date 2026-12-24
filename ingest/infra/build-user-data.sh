@@ -33,6 +33,7 @@ JUDGE_MODEL=%s
 files = [
     ("/opt/obs/config.env", config.encode(), "0600"),
     ("/opt/obs/bin/deploy-pull.sh", (here / "deploy-pull.sh").read_bytes(), "0755"),
+    ("/opt/obs/bin/deploy-core.sh", (here / "deploy-core.sh").read_bytes(), "0755"),
     ("/opt/obs/bin/render-env.sh", (here / "render-env.sh").read_bytes(), "0755"),
     ("/opt/obs/bin/backup-db.sh", (here / "backup-db.sh").read_bytes(), "0755"),
     ("/opt/obs/bin/row-counts.sh", (here / "row-counts.sh").read_bytes(), "0755"),

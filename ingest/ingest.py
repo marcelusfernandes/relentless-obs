@@ -10,13 +10,13 @@ import psycopg2, psycopg2.extras
 try:
     import board_signal
     from ci_signal import ci_for_pr, gh_api
-    from delta import gather_sources, load_cache, save_cache
+    from delta import cache_path, fetch_all, gather_sources, load_cache, own_rows, save_cache
     from schema import apply_extra_schema
     from store import record_cursors
 except ImportError:
     from ingest import board_signal
     from ingest.ci_signal import ci_for_pr, gh_api
-    from ingest.delta import gather_sources, load_cache, save_cache
+    from ingest.delta import cache_path, fetch_all, gather_sources, load_cache, own_rows, save_cache
     from ingest.schema import apply_extra_schema
     from ingest.store import record_cursors
 
@@ -184,6 +184,21 @@ def make_agent_of(by_id):
     return agent_of
 
 
+def prune_github(gone, repo, issue_rows, pr_rows, complete):
+    """Delete issues/PRs of `repo` that the read no longer returned, only after a complete read.
+
+    A truncated list, or rows dropped for missing proof of origin, would make
+    every row past the cut look deleted (A11 history used by Metabase).
+    Returns True when the deletions ran.
+    """
+    if not complete:
+        print('cleanup: GitHub read incomplete; issue and PR rows kept', file=sys.stderr)
+        return False
+    if pr_rows: gone('prs', 'DELETE FROM prs WHERE repo = %s AND NOT pr_number = ANY(%s)', (repo, [r_[1] for r_ in pr_rows]))
+    if issue_rows: gone('issues', 'DELETE FROM issues WHERE repo = %s AND NOT issue_number = ANY(%s)', (repo, [r_[1] for r_ in issue_rows]))
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--since', default='2026-10-01'); ap.add_argument('--repo', default=os.environ.get('GITHUB_REPO'), required=not os.environ.get('GITHUB_REPO'))
@@ -194,27 +209,35 @@ def main():
     a = ap.parse_args()
     until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime('%Y-%m-%dT00:00:00Z')
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    issue_fields = 'number,title,state,stateReason,createdAt,closedAt,labels,updatedAt,milestone'
+    issue_fields = 'number,title,state,stateReason,createdAt,closedAt,labels,updatedAt,milestone,url'
     pr_fields = 'number,title,state,mergedAt,createdAt,updatedAt,headRefName,closingIssuesReferences,headRefOid,additions,deletions,changedFiles,url'
+    max_items = int(os.environ.get('INGEST_GH_MAX_ITEMS', '20000'))
+    read = {'complete': True}
+
+    def gh_list(kind, fields, day):
+        def page(limit):
+            cmd = [kind, 'list', '-R', a.repo, '--state', 'all', '--limit', str(limit), '--json', fields]
+            if day:
+                cmd += ['--search', 'updated:>=%s' % day]
+            return gh_json(*cmd) or []
+        rows, complete = fetch_all(page, cap=max_items)
+        if not complete:
+            print('warn: %s list stopped at %d rows; deletions and cursor skipped' % (kind, len(rows)), file=sys.stderr)
+            read['complete'] = False
+        return rows
 
     def fetch_issue_list(day):
-        cmd = ['issue', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json', issue_fields]
-        if day:
-            cmd += ['--search', 'updated:>=%s' % day]
-        return gh_json(*cmd) or []
+        return gh_list('issue', issue_fields, day)
 
     def fetch_pr_list(day):
-        cmd = ['pr', 'list', '-R', a.repo, '--state', 'all', '--limit', '1000', '--json', pr_fields]
-        if day:
-            cmd += ['--search', 'updated:>=%s' % day]
-        return gh_json(*cmd) or []
+        return gh_list('pr', pr_fields, day)
 
     payload = None
     state_path = ''
     if a.incremental:
         state_dir = a.state_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'state')
-        state_path = os.path.join(state_dir, 'ingest_cache.json')
-        cache = None if a.full else load_cache(state_path)
+        state_path = cache_path(state_dir, a.repo)
+        cache = None if a.full else load_cache(state_path, a.repo)
         if cache and board_signal.cache_lacks_milestone(cache):
             # Snapshot from before the board UI: refetch GitHub once so every issue gets its milestone.
             cache = dict(cache, github_cursor=None)
@@ -225,12 +248,17 @@ def main():
 
         issues, prs, obs, scores, payload = gather_sources(
             cache, a.since, until, now_iso, overlap_h, 1,
-            fetch_issue_list, fetch_pr_list, fetch_obs, fetch_scores)
+            fetch_issue_list, fetch_pr_list, fetch_obs, fetch_scores, repo=a.repo)
         print('ingest mode github=%s langfuse=%s' % (payload['github_mode'], payload['langfuse_mode']), file=sys.stderr)
+        dropped = payload['github_dropped']
     else:
-        # ---- GitHub (full snapshot; same result shape as before, plus updatedAt)
-        issues = fetch_issue_list(None)
-        prs = fetch_pr_list(None)
+        # ---- GitHub (full snapshot; same result shape as before, plus updatedAt and url)
+        issues, lost_i = own_rows(fetch_issue_list(None), a.repo, 'issues')
+        prs, lost_p = own_rows(fetch_pr_list(None), a.repo, 'pull')
+        dropped = lost_i + lost_p
+    if dropped:
+        print('warn: %d GitHub rows without a URL of %s dropped; deletions and cursor skipped' % (dropped, a.repo), file=sys.stderr)
+        read['complete'] = False
     with cf.ThreadPoolExecutor(6) as ex:
         rounds = dict(zip([p['number'] for p in prs], ex.map(lambda p: ci_rounds(a.repo, p['headRefName']), prs)))
         ci = dict(zip([p['number'] for p in prs], ex.map(lambda p: ci_status(a.repo, p), prs)))
@@ -408,8 +436,7 @@ def main():
                        " OR (split_part(t.session_id, '#', 1) = %%s AND NOT t.session_id = ANY(%%s))"
                        % (table, ', '.join(['%s::text[]'] * len(keys)), ', '.join('c%d' % j for j in range(len(keys))), match))
                 gone(table, sql, [sessions] + arrays + [a.repo, sessions])
-        if pr_rows: gone('prs', 'DELETE FROM prs WHERE repo = %s AND NOT pr_number = ANY(%s)', (a.repo, [r_[1] for r_ in pr_rows]))
-        if issue_rows: gone('issues', 'DELETE FROM issues WHERE repo = %s AND NOT issue_number = ANY(%s)', (a.repo, [r_[1] for r_ in issue_rows]))
+        prune_github(gone, a.repo, issue_rows, pr_rows, read['complete'])
         if ms_rows is not None:
             gone('milestones', 'DELETE FROM milestones WHERE repo = %s AND NOT milestone_number = ANY(%s)', (a.repo, [r_[1] for r_ in ms_rows]))
         if run_rows: gone('runs', 'DELETE FROM runs WHERE repo = %s AND NOT session_id = ANY(%s)', (a.repo, [r_[0] for r_ in run_rows]))
@@ -424,9 +451,10 @@ def main():
         if board_signal.signal_if_changed(cur, a.repo, board_signal.fingerprint(issue_rows, pr_rows, fp_ms)):
             print('board: change signalled', file=sys.stderr)
         cur.execute('INSERT INTO ingest_log (runs, prs, issues, scores, observations) VALUES (%s,%s,%s,%s,%s)', (len(run_rows), len(pr_rows), len(issue_rows), len(score_rows), len(obs)))
-        if payload:
-            record_cursors(conn, payload['github_cursor'], payload['langfuse_cursor'])
-    if payload and state_path:
+        if payload and read['complete']:
+            record_cursors(conn, payload['github_cursor'], payload['langfuse_cursor'], repo=a.repo)
+    # An incomplete read never becomes the snapshot the next delta merges into.
+    if payload and state_path and read['complete']:
         save_cache(state_path, payload)
     print('ingested: runs=%d prs=%d issues=%d scores=%d traces=%d tools=%d (observations read: %d)' % (len(run_rows), len(pr_rows), len(issue_rows), len(score_rows), len(trace_rows), len(tool_rows), len(obs)))
 

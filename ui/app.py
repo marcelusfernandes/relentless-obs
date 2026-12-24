@@ -18,9 +18,11 @@ be renamed and then taken by someone else; the id cannot). The login is only sho
 The user's own token must also read the target repo (`GET /repos/{repo}`), at
 sign-in and again when the last confirmation is UI_ACCESS_RECHECK_SECONDS old, on
 api/* and on open event streams; nothing is read for a session until GitHub answers
-that check. A revoked token (401) or lost access ends the session at once; a
-confirmed failure to reach GitHub is tolerated for ACCESS_GRACE_SECONDS after the
-last confirmation.
+that check, and no request waits more than ACCESS_WAIT_SECONDS for it in total
+(503 github_unavailable after that, for the request that started the check too).
+A revoked token (401) or lost access ends the session at once; a confirmed failure
+to reach GitHub is tolerated for ACCESS_GRACE_SECONDS after the last confirmation,
+measured when the failure is known.
 """
 import json
 import mimetypes
@@ -45,8 +47,11 @@ MAX_ISSUE_NUMBER = 2 ** 31 - 1
 ACCESS_RECHECK_SECONDS = 60
 ACCESS_GRACE_SECONDS = 300
 ACCESS_RETRY_SECONDS = 10
-# A request whose session is due for a check waits this long for the shared result.
-# Longer than one GitHub call (ui/github.py TIMEOUT); then 503 github_unavailable.
+# Total time a request whose session is due for a check waits for the shared result,
+# counted from when the request reached the check, for every request including the
+# one that started it (the GitHub call runs on its own thread and is not cut short).
+# Longer than one GitHub call (ui/github.py TIMEOUT, 15 s per socket operation);
+# then 503 github_unavailable.
 ACCESS_WAIT_SECONDS = 20
 ACCESS_ENDED = 'GitHub no longer confirms your access. Sign in again.'
 _CHECK = object()
@@ -259,8 +264,11 @@ class BoardWatcher:
         fingerprint = self.store.signal(self.app.config.repo)
         if fingerprint == self.last:
             return False
+        # Marked as handled only once its version is published: if reading the board
+        # fails, the next round tries the same signal again.
+        published = self.app.broadcaster.publish(self.app.current_version())
         self.last = fingerprint
-        return self.app.broadcaster.publish(self.app.current_version())
+        return published
 
     def run(self, stop=None):  # pragma: no cover - exercised on the host
         backoff = 1
@@ -433,12 +441,16 @@ class App:
 
         Access confirmed less than `access_recheck_seconds` ago: served. Older: the
         request does not read anything until GitHub answers again. One check runs per
-        session; other requests of that session wait for its shared result, up to
-        ACCESS_WAIT_SECONDS, then get 503. 'revoked' or 'denied' ends the session
-        (401). Only a confirmed failure to reach GitHub is tolerated, until
-        `access_grace_seconds` after the last confirmation, with a new attempt at
-        most every ACCESS_RETRY_SECONDS; after that, 503 until GitHub answers.
+        session, on its own thread; every request of that session, the one that
+        started it included, waits for its result at most ACCESS_WAIT_SECONDS in
+        total, then gets 503. The clock and the session are read again once the
+        result is in: 'revoked' or 'denied' ends the session (401). Only a confirmed
+        failure to reach GitHub is tolerated, until `access_grace_seconds` after the
+        last confirmation (measured when the failure is known), with a new attempt at
+        most every ACCESS_RETRY_SECONDS after that failure; then 503 until GitHub
+        answers.
         """
+        began = time.monotonic()
         now = self.sessions.clock()
         if now - session.last_ok < self.config.access_recheck_seconds:
             return None
@@ -451,31 +463,58 @@ class App:
         try:
             if self.sessions.get(raw) is not session:
                 return error(401, 'unauthorized', ACCESS_ENDED)
-            now = self.sessions.clock()
-            if now - session.last_ok < self.config.access_recheck_seconds:
-                return None  # the check this request waited for confirmed access
-            decided = self._while_github_down(session, now)
-            if decided is not _CHECK:
-                return decided
+            check = session.check
+            if check is None:
+                now = self.sessions.clock()
+                if now - session.last_ok < self.config.access_recheck_seconds:
+                    return None  # a check that ended meanwhile confirmed access
+                decided = self._while_github_down(session, now)
+                if decided is not _CHECK:
+                    return decided
+                check = session.check = threading.Event()
+                threading.Thread(target=self._check_access, args=(raw, session, check, now),
+                                 name='ui-access-check', daemon=True).start()
+        finally:
+            session.check_lock.release()
+        if not check.wait(max(0.0, ACCESS_WAIT_SECONDS - (time.monotonic() - began))):
+            print('ui: access check still running; request not served', flush=True)
+            return _unconfirmed()
+        if self.sessions.get(raw) is not session:
+            return error(401, 'unauthorized', ACCESS_ENDED)
+        now = self.sessions.clock()
+        if now - session.last_ok < self.config.access_recheck_seconds:
+            return None
+        if session.github_down:
+            return self._within_grace(session, now)
+        return _unconfirmed()
+
+    def _check_access(self, raw, session, check, started):
+        """One access check (its own thread). `started` is the clock when it began."""
+        verdict = None
+        try:
             try:
                 verdict = self.github.repo_access(session.token)
             except GitHubError:
-                session.checked_at = now
-                session.github_down = True
                 print('ui: access check could not reach GitHub', flush=True)
-                return self._within_grace(session, now)
-            session.checked_at = now
-            session.github_down = False
-            if verdict != 'ok':
+            except Exception as err:  # noqa: BLE001 - counted as not reaching GitHub; log the class only
+                print('ui: access check failed (%s)' % type(err).__name__, flush=True)
+            with session.check_lock:
+                session.checked_at = self.sessions.clock()  # the next attempt counts from here
+                session.github_down = verdict is None
+                if verdict == 'ok':
+                    session.last_ok = started
+            if verdict not in (None, 'ok'):
                 self.sessions.drop(raw)
                 if verdict == 'denied':
-                    self.github.revoke(session.token)
+                    try:
+                        self.github.revoke(session.token)
+                    except Exception as err:  # noqa: BLE001 - the session is gone either way
+                        print('ui: token revoke failed (%s)' % type(err).__name__, flush=True)
                 print('ui: session ended; GitHub no longer confirms access (%s)' % verdict, flush=True)
-                return error(401, 'unauthorized', ACCESS_ENDED)
-            session.last_ok = now
-            return None
         finally:
-            session.check_lock.release()
+            with session.check_lock:
+                session.check = None
+            check.set()
 
     def _while_github_down(self, session, now):
         """After a confirmed failure to reach GitHub, attempts are spaced ACCESS_RETRY_SECONDS apart."""
@@ -601,6 +640,13 @@ class App:
             return error(422, 'invalid', 'A comment has 1 to 65536 characters.')
         try:
             self.github.issue(number)  # read-only token: the number must be an issue of this repo, not a PR
+        except NotFound:
+            return error(404, 'not_found')
+        except GitHubError:
+            # The service's read token, not the person's: a 401 here says nothing about
+            # the session, which stays.
+            return error(502, 'github_unavailable', 'GitHub did not answer. Try again.')
+        try:
             created = self.github.create_comment(number, text, session.token)
         except NotFound:
             return error(404, 'not_found')

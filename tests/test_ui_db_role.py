@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import psycopg2
 import psycopg2.errors
@@ -30,6 +31,7 @@ import psycopg2.extensions
 
 from ingest.ingest import SCHEMA
 from ingest.schema import UI_READ_TABLES, apply_extra_schema
+from ingest.store import ensure_schema
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ROLE_SCRIPT = ROOT / 'ingest' / 'infra' / 'ui_db_role.py'
@@ -118,9 +120,8 @@ class PgRoleTests(unittest.TestCase):
             cls.stack = cls.connect('obs')
             with cls.stack, cls.stack.cursor() as cur:
                 cur.execute(SCHEMA)
-                apply_extra_schema(cur)
-            with cls.stack, cls.stack.cursor() as cur:
-                apply_extra_schema(cur)  # twice, as every service start does
+            ensure_schema(cls.stack)
+            ensure_schema(cls.stack)  # twice, as every service start does
             # Pre-deploy step on the host: audit, then take CONNECT/TEMPORARY away from PUBLIC.
             cls.psql(cls.script_sql('--audit'))
             cls.psql(cls.script_sql('--restrict-public'))
@@ -380,8 +381,7 @@ class PgRoleTests(unittest.TestCase):
             cur.execute('GRANT INSERT, UPDATE ON issues TO obs_ui')
             cur.execute('GRANT SELECT ON runs TO obs_ui')
             cur.execute('REVOKE SELECT ON milestones FROM obs_ui')
-        with self.stack, self.stack.cursor() as cur:
-            apply_extra_schema(cur)
+        ensure_schema(self.stack)
         with self.stack.cursor() as cur:
             cur.execute("SELECT has_table_privilege('obs_ui', 'issues', 'INSERT'), has_table_privilege('obs_ui', 'issues', 'UPDATE'), "
                         "has_table_privilege('obs_ui', 'issues', 'SELECT'), has_table_privilege('obs_ui', 'runs', 'SELECT'), "
@@ -400,11 +400,9 @@ class PgRoleTests(unittest.TestCase):
                 row = cur.fetchone()
             self.stack.rollback()
             return row
-        with self.stack, self.stack.cursor() as cur:
-            apply_extra_schema(cur)
+        ensure_schema(self.stack)
         before = snapshot()
-        with self.stack, self.stack.cursor() as cur:
-            apply_extra_schema(cur)
+        ensure_schema(self.stack)
         self.assertEqual(snapshot(), before)
 
     def test_services_skip_the_role_block_while_another_holds_it(self):
@@ -414,8 +412,7 @@ class PgRoleTests(unittest.TestCase):
             with holder.cursor() as cur:
                 cur.execute("SELECT pg_advisory_lock(hashtext('obs_ui_role'))")
             started = time.monotonic()
-            with self.stack, self.stack.cursor() as cur:
-                apply_extra_schema(cur)
+            ensure_schema(self.stack)
             self.assertLess(time.monotonic() - started, 3)
             self.assertTrue(any(re.search('another transaction is applying it', n) for n in self.stack.notices))
         finally:
@@ -536,22 +533,78 @@ class PgRoleTests(unittest.TestCase):
         self.stack_sql('GRANT SELECT ON runs TO PUBLIC')
         try:
             self.stack.notices.clear()
-            with self.stack, self.stack.cursor() as cur:
-                apply_extra_schema(cur)  # every service start; it must not fail
+            ensure_schema(self.stack)  # every service start; it must not fail
             self.assertTrue(any('obs_ui cannot sign in until fixed: read on public.runs' in n for n in self.stack.notices))
             self.assertFalse(self.can_login())
             self.assertEnded(open_session)
             self.assertCannotSignIn()
-            with self.stack, self.stack.cursor() as cur:
-                apply_extra_schema(cur)  # stays off, still does not fail
+            ensure_schema(self.stack)  # stays off, still does not fail
             self.assertFalse(self.can_login())
         finally:
             self.stack_sql('REVOKE SELECT ON runs FROM PUBLIC')
-        with self.stack, self.stack.cursor() as cur:
-            apply_extra_schema(cur)
+        ensure_schema(self.stack)
         self.assertFalse(self.can_login())  # only the deploy gives LOGIN back
         self.apply_role_script()
         self.assertHealthy()
+
+    def test_privileges_obs_ui_passed_on_never_break_the_migration(self):
+        """Review A.4 / security C.9: obs_ui re-granted SELECT on runs (2BP01 on REVOKE).
+
+        The webhook's and the worker's migration still commits, sign-in stays off,
+        the other role keeps its privilege (no CASCADE), and the deploy refuses
+        with a reason. Fixed by hand, the next deploy check lets the ui in again."""
+        open_session = self.ui()
+        self.stack_sql('CREATE ROLE obs_reader NOLOGIN',
+                       'GRANT SELECT ON runs TO obs_ui WITH GRANT OPTION',
+                       'SET ROLE obs_ui; GRANT SELECT ON runs TO obs_reader; RESET ROLE')
+        try:
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    self.stack.notices.clear()
+                    ensure_schema(self.stack)  # must not raise
+                    self.assertTrue(any('obs_ui restrictions not applied' in n and 'dependent privileges' in n
+                                        for n in self.stack.notices), self.stack.notices)
+                    self.assertTrue(any('obs_ui cannot sign in until fixed: read on public.runs' in n
+                                        for n in self.stack.notices))
+                    # The common migration committed: a new board table would exist.
+                    self.assertEqual(self.query("SELECT to_regclass('public.board_signal') IS NOT NULL")[0], True)
+                    self.assertFalse(self.can_login())
+                    self.assertTrue(self.query("SELECT has_table_privilege('obs_reader', 'runs', 'SELECT')")[0])
+            self.assertEnded(open_session)
+            self.assertCannotSignIn()
+            stderr = self.refused()
+            self.assertIn('obs_ui refused: it granted its privileges on to other roles', stderr)
+            self.assertFalse(self.can_login())
+            self.assertTrue(self.query("SELECT has_table_privilege('obs_reader', 'runs', 'SELECT')")[0])
+        finally:
+            self.stack_sql('SET ROLE obs_ui; REVOKE SELECT ON runs FROM obs_reader; RESET ROLE',
+                           'REVOKE ALL ON runs FROM obs_ui', 'DROP ROLE obs_reader')
+        self.apply_role_script()
+        self.assertHealthy()
+
+    def test_a_failing_role_block_turns_sign_in_off_in_its_own_transaction(self):
+        """Any other error in the block (here: a statement timeout) cannot leave the old login on."""
+        from ingest import schema
+        self.assertTrue(self.can_login())
+        open_session = self.ui()
+        logged = []
+        with mock.patch.object(schema, 'UI_ROLE_SQL', "DO $x$ BEGIN RAISE EXCEPTION USING ERRCODE = '57014'; END $x$"):
+            self.assertFalse(schema.check_ui_role(self.stack, logged.append))
+        self.assertIn('obs_ui role check failed (57014); turning its sign-in off', logged)
+        self.assertIn('obs_ui sign-in is off', logged)
+        self.assertFalse(self.can_login())
+        self.assertEnded(open_session)
+        self.apply_role_script()
+        self.assertHealthy()
+
+    def test_the_ingest_migration_does_not_touch_the_role(self):
+        """ingest.py runs SCHEMA + apply_extra_schema in its upsert transaction: no role block there."""
+        with self.stack, self.stack.cursor() as cur:
+            cur.execute('SET LOCAL lock_timeout = 1')
+            cur.execute(SCHEMA)
+            apply_extra_schema(cur)
+            cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()")
+            self.assertEqual(cur.fetchone()[0], 0)
 
     def test_a_role_without_rights_skips_the_block(self):
         conn = self.ui()

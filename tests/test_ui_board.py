@@ -143,6 +143,21 @@ class PayloadTests(unittest.TestCase):
         self.assertIsNone(epic['milestone'])
         self.assertEqual(response.header('ETag'), '"%s"' % body['version'])
 
+    def test_updated_at_stays_null_for_a_row_never_synced(self):
+        """Contract: updatedAt may be null (row from before the first sync); no date is made up."""
+        self.store.issues.append({'issue_number': 3, 'title': 'Old closed', 'state': 'closed', 'labels': 'state:done',
+                                  'milestone_number': None, 'created_at': None, 'updated_at': None,
+                                  'closed_at': None})
+        self.store.issues[0]['updated_at'] = None
+        response = self.get()
+        self.assertEqual(response.status, 200)
+        cards = {c['number']: c for c in response.json()['issues']}
+        self.assertIsNone(cards[3]['updatedAt'])
+        self.assertIsNone(cards[3]['createdAt'])
+        self.assertEqual(cards[3]['column'], 'done')
+        self.assertIsNone(cards[142]['updatedAt'])
+        self.assertEqual(cards[142]['createdAt'], '2026-12-20T14:02:11Z')
+
     def test_pr_state_and_ci_mapping(self):
         cases = [({'merged': True, 'state': 'merged', 'ci_status': 'failing'}, ('merged', 'failure')),
                  ({'merged': False, 'state': 'closed', 'ci_status': 'pending'}, ('closed', 'pending')),
