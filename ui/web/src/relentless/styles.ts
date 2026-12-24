@@ -135,6 +135,9 @@ a.rl-panel__link:hover, a.rl-panel__pr:hover { color: var(--ink); text-decoratio
 .rl-reply__bar small { min-width: 0; font-size: 11.5px; color: var(--faint); }
 .rl-reply__bar > :is(button, .ui-buttonc) { flex: none; }
 .rl-reply__error { margin: 8px 2px 0; font-size: 12.5px; color: var(--aui-red, #d92d20); }
+.rl-reply__ok { display: flex; align-items: center; gap: 6px; margin: 8px 2px 0; font-size: 12.5px; color: var(--muted); }
+.rl-reply__ok > svg { flex: none; color: var(--aui-green, #17b26a); }
+.rl-reply__ok:empty { display: none; }
 
 /* ---------- Milestones ---------- */
 .rl-ms-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); align-content: start; gap: 10px; flex: 1; min-height: 0; margin: 0; padding: 4px 12px 16px 14px; overflow-y: auto; list-style: none; }
@@ -164,19 +167,29 @@ a.rl-panel__link:hover, a.rl-panel__pr:hover { color: var(--ink); text-decoratio
    shows it as a drawer on narrow ones; here it is that drawer at every width: it slides in from the right, over the
    board, which keeps its width. Wide, there is no scrim: the board stays in reach, another card swaps the issue. ---------- */
 .rl-app.ui-as-app[data-panel] { --panel-col: 0px; }
+/* However wide it is dragged, the panel leaves the sidebar and one column of the board (284 px) in sight. Set here,
+   outside the query: the app is the query's container, and a container's own rules cannot sit inside its query. */
+.rl-app.ui-as-app { --rl-panel: min(var(--panel-w, 480px), max(320px, 100% - var(--side-col) - 284px)); }
 @container ui-as (width > 900px) {
   .rl-app.ui-as-app[data-panel] > .ui-as-main { margin-right: var(--frame-gap); }
-  .rl-app.ui-as-app > .ui-as-panel { grid-area: auto; position: absolute; z-index: 50; top: 0; right: 0; bottom: 0; width: var(--panel-w, 480px); max-width: calc(100% - 56px); margin: 0; padding: 10px 12px; border: 0; border-radius: calc(var(--aui-radius-lg, 10px) + 8px) 0 0 calc(var(--aui-radius-lg, 10px) + 8px); background: var(--panel); box-shadow: 0 0 0 0.5px var(--line-strong), 0 24px 48px -12px rgba(0, 0, 0, 0.28); }
+  .rl-app.ui-as-app > .ui-as-panel { grid-area: auto; position: absolute; z-index: 50; top: 0; right: 0; bottom: 0; width: var(--rl-panel); max-width: calc(100% - 56px); margin: 0; padding: 10px 12px; border: 0; border-radius: calc(var(--aui-radius-lg, 10px) + 8px) 0 0 calc(var(--aui-radius-lg, 10px) + 8px); background: var(--panel); box-shadow: 0 0 0 0.5px var(--line-strong), 0 24px 48px -12px rgba(0, 0, 0, 0.28); }
   .rl-app.ui-as-app[data-panel="closed"] > .ui-as-panel { opacity: 1; translate: calc(100% + 24px) 0; transition: translate 380ms var(--ease), visibility 0s 380ms; }
   .rl-app.ui-as-app[data-panel="open"] > .ui-as-panel { translate: 0 0; transition: translate 420ms var(--ease), visibility 0s; }
   /* The handle to drag it wider sits on its left edge, over it */
-  .rl-app.ui-as-app > .ui-as-resizer[data-edge="right"] { z-index: 51; top: 0; bottom: 0; right: calc(var(--panel-w, 480px) - 6px); }
-  /* Room to scroll the columns under the panel out from under it. It adds no width to the row (the margins take it
-     back), so the columns keep their size; it only lengthens what can be scrolled. Closing gives it back in step. */
+  .rl-app.ui-as-app > .ui-as-resizer[data-edge="right"] { z-index: 51; top: 0; bottom: 0; right: calc(var(--rl-panel) - 6px); }
+  /* What the panel covers of the board is measured by board.tsx (--rl-cover). Everything with a control or words in
+     it steps aside by that much, so nothing waits (or takes the focus) under the panel. */
+  .rl-app .rl-bar, .rl-app .rl-toolbar { transition: padding-right 380ms var(--ease); }
+  .rl-app .rl-notice { transition: margin-right 380ms var(--ease); }
+  .rl-app.ui-as-app[data-panel="open"] .rl-bar { padding-right: calc(12px + var(--rl-cover, 0px)); }
+  .rl-app.ui-as-app[data-panel="open"] .rl-toolbar { padding-right: calc(12px + var(--rl-cover, 0px)); }
+  .rl-app.ui-as-app[data-panel="open"] .rl-notice { margin-right: calc(12px + var(--rl-cover, 0px)); }
+  .rl-app.ui-as-app[data-panel="open"] .rl-fill { padding-right: calc(12px + var(--rl-cover, 0px)); }
+  /* The columns run on under the panel, with room to scroll them out from under it. That room adds no width to the
+     row (the margins take it back), so the columns keep their size; it only lengthens what can be scrolled. Closing
+     gives it back in step. */
   .rl-app .rl-columns::after { content: ""; flex: none; width: 0; height: 1px; margin: 0 0 0 -10px; transition: width 380ms var(--ease), margin-right 380ms var(--ease); }
-  .rl-app.ui-as-app[data-panel="open"] .rl-columns::after { width: calc(var(--panel-w, 480px) - var(--frame-gap)); margin-right: calc(var(--frame-gap) - var(--panel-w, 480px)); transition: none; }
-  /* A toast stays in the part of the page that shows */
-  .rl-app.ui-as-app[data-panel="open"] .ui-as-toast { left: calc(50% - var(--panel-w, 480px) / 2); }
+  .rl-app.ui-as-app[data-panel="open"] .rl-columns::after { width: var(--rl-cover, 0px); margin-right: calc(0px - var(--rl-cover, 0px)); transition: none; }
 }
 
 @container ui-as (max-width: 900px) {
@@ -196,6 +209,7 @@ a.rl-panel__link:hover, a.rl-panel__pr:hover { color: var(--ink); text-decoratio
 }
 @media (prefers-reduced-motion: reduce) {
   .rl-ms__bar i { transition: none; }
+  .rl-app .rl-bar, .rl-app .rl-toolbar, .rl-app .rl-notice, .rl-app .rl-columns::after { transition: none; }
 }
 `;
 

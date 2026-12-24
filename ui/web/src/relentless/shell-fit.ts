@@ -18,4 +18,21 @@ export function useShellFit(): void {
     window.addEventListener("keydown", swallow, true);
     return () => window.removeEventListener("keydown", swallow, true);
   }, []);
+  // On wide screens the shell folds the work area without moving the focus: it would stay on a button that is now
+  // out of reach. It goes to the button that brings the panel back, as the shell itself does on narrow screens.
+  useEffect(() => {
+    const app = document.querySelector<HTMLElement>(".rl-app.ui-as-app");
+    if (!app || typeof MutationObserver === "undefined") return;
+    let was = app.dataset.panel;
+    const seen = new MutationObserver(() => {
+      const now = app.dataset.panel;
+      if (now === was) return;
+      was = now;
+      if (now !== "closed") return;
+      const at = document.activeElement;
+      if (!at || at === document.body || app.querySelector(":scope > .ui-as-panel")?.contains(at)) app.querySelector<HTMLElement>(":scope > .ui-as-panel-open")?.focus({ preventScroll: true });
+    });
+    seen.observe(app, { attributes: true, attributeFilter: ["data-panel"] });
+    return () => seen.disconnect();
+  }, []);
 }

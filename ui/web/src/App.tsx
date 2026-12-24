@@ -1,7 +1,7 @@
 // One shell, three pages. The address after `#` says which page, which milestone and which issue is open.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Analytics01Icon, CubeIcon, InboxIcon, Layers01Icon } from "@hugeicons/core-free-icons";
-import { AppShell, useToast, useWorkArea, type ShellGroup, type ShellNavItem } from "@/components/ui/app-shell";
+import { AppShell, useWorkArea, type ShellGroup, type ShellNavItem } from "@/components/ui/app-shell";
 import { getMe, isUnauthorized, loginUrl, logout } from "@/relentless/api.ts";
 import { BoardPage } from "@/relentless/board.tsx";
 import { IssuePanel } from "@/relentless/issue-panel.tsx";
@@ -57,7 +57,8 @@ export function App() {
 function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   const [route, go] = useRoute();
   const state = useBoard(onSignedOut);
-  const [toast, showToast] = useToast();
+  // Comments being written, by issue. Kept here so they outlive the panel; they go when the person signs out or reloads.
+  const drafts = useRef(new Map<number, string>()).current;
   const { board } = state;
   const milestones = board?.milestones ?? [];
   const openMilestones = milestones.filter((m) => m.state === "open");
@@ -70,7 +71,7 @@ function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         title: route.issue === null ? t.issue : `#${route.issue}${issue ? ` ${issue.title}` : ""}`,
         icon: InboxIcon,
         content: (
-          <IssuePanel number={route.issue} stamp={issue?.updatedAt} me={me} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} showToast={showToast} />
+          <IssuePanel number={route.issue} stamp={issue?.updatedAt} me={me} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} drafts={drafts} />
         ),
       },
     ],
@@ -154,7 +155,6 @@ function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
           account={account}
         />
       )}
-      {toast}
     </AppShell>
   );
 }

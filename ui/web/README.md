@@ -48,7 +48,7 @@ never be deployed and is not part of `dist/`.
 | `src/relentless/logic.ts` | Pure helpers: columns, markers, filters, routes, the stale rule. Tested in `logic.test.ts` |
 | `src/relentless/strings.ts` | Every sentence the UI shows, in one file |
 | `src/relentless/board.tsx` | Board page |
-| `src/relentless/issue-panel.tsx` | Issue panel: facts, description, timeline, comment box. It opens over the board from the right (the shell's work area as a drawer, styled in the last block of `styles.ts`); Escape closes it unless a comment is being written |
+| `src/relentless/issue-panel.tsx` | Issue panel: facts, description, timeline, comment box. It opens over the board from the right (the shell's work area as a drawer, styled in the last block of `styles.ts`); Escape closes it. A comment being written is kept per issue, in memory only, until it is sent or the person signs out or reloads. The panel never covers the sidebar or the last 284 px of the board, and the bar, the filters and the notice step aside by what it covers |
 | `src/relentless/pages.tsx` | Milestones, Dashboard placeholder, sign-in page, account menu |
 | `src/relentless/styles.ts` | Styles of our own screens, built on the shell's variables |
 | `src/relentless/shell-fit.ts` | Switches off the shell's sample menus and search (see Known gaps) |

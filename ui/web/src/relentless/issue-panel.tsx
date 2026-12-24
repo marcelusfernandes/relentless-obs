@@ -1,11 +1,13 @@
 /*
  * The panel of one issue. It opens over the board from the right (the shell's work area as a drawer): what it is, where it stands, its whole history in one list
  * (label changes and comments, oldest first) and a box to comment.
+ * What is typed in the box waits for its issue (in memory, until it is sent or the person signs out), so another card
+ * or Escape never drops it.
  * The activity list and the reply box follow the issue view of the affectUI `kanban` screen.
  * Text from GitHub is always drawn as text – never as HTML.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Alert02Icon, ArrowUp02Icon, GitPullRequestIcon, LinkSquare02Icon, Refresh01Icon } from "@hugeicons/core-free-icons";
+import { Alert02Icon, ArrowUp02Icon, GitPullRequestIcon, LinkSquare02Icon, Refresh01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { Badge } from "@/components/ui/badge-clean";
 import { Button } from "@/components/ui/button-clean";
 import { EmptyState, Icon, Loading, Skeleton } from "@/components/ui/app-shell";
@@ -76,29 +78,62 @@ export type IssuePanelProps = {
   onUnauthorized: () => void;
   /** Escape asks to close the panel */
   onClose: () => void;
-  showToast: (text: string) => void;
+  /** Comments not sent yet, by issue number. The caller keeps the map, so it outlives the panel and ends with the session. */
+  drafts: Map<number, string>;
 };
 
-export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized, onClose, showToast }: IssuePanelProps) {
+/** How long "Comment posted" stays under the box, in milliseconds */
+const POSTED_FOR = 4000;
+
+export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized, onClose, drafts }: IssuePanelProps) {
   const [issue, setIssue] = useState<IssueDetail | null>(null);
   const [error, setError] = useState<"gone" | "failed" | null>(null);
   const [round, setRound] = useState(0);
   const [long, setLong] = useState(false);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftText] = useState(() => (number === null ? "" : (drafts.get(number) ?? "")));
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [posted, setPosted] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
 
-  // Another issue: start clean. The draft belongs to the issue it was written for.
+  // Another issue: start clean. The draft belongs to the issue it was written for, and waits there.
   useEffect(() => {
     setIssue(null);
     setError(null);
     setLong(false);
-    setDraft("");
+    setDraftText(number === null ? "" : (drafts.get(number) ?? ""));
     setSendError(null);
-  }, [number]);
+    setPosted(false);
+  }, [number, drafts]);
+  const setDraft = (issueNumber: number, text: string) => {
+    if (text.trim()) drafts.set(issueNumber, text);
+    else drafts.delete(issueNumber);
+    setDraftText(text);
+  };
+  useEffect(() => {
+    if (!posted) return;
+    const timer = window.setTimeout(() => setPosted(false), POSTED_FOR);
+    return () => window.clearTimeout(timer);
+  }, [posted]);
+  // The send button goes off once the box is empty, which drops the keyboard focus on the page. Take it back to the box,
+  // and only then show the end of the history: moving the focus stops a scroll that is on its way.
+  const box = useRef<HTMLTextAreaElement>(null);
+  const wasSending = useRef(false);
+  const showEnd = useRef(false);
+  useEffect(() => {
+    if (wasSending.current && !sending) {
+      const at = document.activeElement;
+      if (!at || at === document.body || (at as HTMLButtonElement).disabled) box.current?.focus({ preventScroll: true });
+      if (showEnd.current) {
+        const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        end.current?.scrollIntoView({ block: "end", behavior: calm ? "auto" : "smooth" });
+      }
+      showEnd.current = false;
+    }
+    wasSending.current = sending;
+  }, [sending]);
 
   useEffect(() => {
     if (number === null) return;
@@ -117,19 +152,18 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
     return () => abort.abort();
   }, [number, stamp, round]);
 
-  // Escape closes the panel – unless words wait in the comment box: closing would drop them.
+  // Escape closes the panel, at every width (on narrow screens the shell does it). Words in the comment box are kept.
   // An open menu takes the key first (the Popover catches it before it gets here).
   const close = useRef(onClose);
   close.current = onClose;
-  const hasDraft = draft.trim() !== "";
   useEffect(() => {
-    if (number === null || hasDraft) return;
+    if (number === null) return;
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.defaultPrevented) close.current();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [number, hasDraft]);
+  }, [number]);
 
   if (number === null)
     return (
@@ -173,12 +207,13 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
     if (!body || sending) return;
     setSending(true);
     setSendError(null);
+    setPosted(false);
     try {
       const item = await postComment(issue.number, body, me.csrfToken);
       setIssue((was) => (was && was.number === issue.number && !was.timeline.some((x) => x.id === item.id) ? { ...was, timeline: [...was.timeline, item] } : was));
-      setDraft("");
-      showToast(t.commentPosted);
-      window.setTimeout(() => end.current?.scrollIntoView({ block: "end", behavior: "smooth" }));
+      setDraft(issue.number, "");
+      setPosted(true);
+      showEnd.current = true;
     } catch (e) {
       if (isUnauthorized(e)) unauthorized.current();
       else setSendError(e instanceof ApiError && e.status === 403 ? t.sessionExpired : t.commentFailed);
@@ -294,13 +329,14 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
         )}
         <div className="rl-reply">
           <textarea
+            ref={box}
             value={draft}
             placeholder={t.commentPlaceholder}
             aria-label={t.comment}
             rows={3}
             maxLength={MAX_COMMENT}
-            disabled={sending}
-            onChange={(e) => setDraft(e.target.value)}
+            readOnly={sending}
+            onChange={(e) => (setPosted(false), setDraft(issue.number, e.target.value))}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
@@ -320,6 +356,15 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
             {sendError}
           </p>
         )}
+        {/* Said inside the panel, next to the box: on narrow screens the panel covers the page and anything shown there */}
+        <p className="rl-reply__ok" role="status">
+          {posted && (
+            <>
+              <Icon icon={Tick02Icon} size={14} />
+              {t.commentPosted}
+            </>
+          )}
+        </p>
         <div ref={end} />
       </section>
     </div>

@@ -19,6 +19,10 @@ Revision of 2026-12-24, after the QA retest: the wording of the `503
 github_unavailable` row, and the browser opening the event stream again after
 an error answer.
 
+Second revision of 2026-12-24, after the second security review (service commit
+`70a5438`): a request that arrives while the confirmation of access is due
+waits for it, for up to 20 seconds, and reads nothing before GitHub answers.
+
 Scope is cut 1 of the product cut ("see and talk"): board, issue panel with one
 timeline, comments. Creating issues and milestones (cut 2) and the dashboard
 data (cut 3) are reserved names only.
@@ -62,7 +66,7 @@ Any non-2xx answer from `api/*` is JSON:
 | 408 | `timeout` | The body of a `POST` did not arrive within 15 seconds |
 | 422 | `invalid` | Body failed validation: not JSON, empty comment, more than 65536 characters, or a body over 512 KiB |
 | 502 | `github_unavailable` | GitHub refused or timed out. This includes GitHub answering 403 to a comment |
-| 503 | `github_unavailable` | GitHub has not confirmed the user's access for 5 minutes. The session is kept, and the service asks GitHub again on a later request, at most every 10 seconds |
+| 503 | `github_unavailable` | GitHub has not confirmed the user's access for 5 minutes, or a confirmation that was due did not come back within 20 seconds. The session is kept, and the service asks GitHub again on a later request, at most every 10 seconds |
 | 503 | `unavailable` | Database not reachable, service not configured yet, too many open event streams, or too many connections (then with `Retry-After: 5`) |
 
 The order of the checks is fixed. Without a session every `api/*` request
@@ -97,9 +101,20 @@ shows the sign-in screen again.
 While a session lives, the service asks GitHub with the user's own token, at
 most once a minute, whether the account still reads the repository. A revoked
 token or lost access ends the session at once: the next `api/*` request answers
-`401` and an open event stream is closed. When GitHub does not answer, the
-session keeps working for 5 minutes after the last confirmation and then gets
-`503 github_unavailable` until GitHub answers again.
+`401` and an open event stream is closed.
+
+When the last confirmation is a minute old, the session reads nothing until
+GitHub answers. The request that finds it so asks GitHub, and the other
+requests of the same session wait for that one answer. A request waits up to 20
+seconds and then gets `503 github_unavailable`; a request that waited gets
+`401` when the answer ends the session. So any `api/*` answer can take up to 20
+seconds, and the web app sets no shorter limit of its own: it asks for the
+board one request at a time, and the next poll waits for the one under way.
+
+Only after GitHub failed to answer does the session keep working on the last
+confirmation, for 5 minutes counted from it, with a new attempt at most every
+10 seconds. After those 5 minutes it gets `503 github_unavailable` until GitHub
+answers again.
 
 Every request that changes something (`POST`) sends `X-CSRF-Token` with the
 value from `GET api/me`. The server also rejects a foreign `Origin`.

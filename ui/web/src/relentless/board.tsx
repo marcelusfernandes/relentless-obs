@@ -118,23 +118,26 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
   }, [placedKey]);
 
   // The issue opens over the board, from the right. The opened card stays in view: clear of the panel while it slides
-  // in or is dragged wider. Only the board's own scrollers move, never the page.
+  // in or is dragged wider. So does a card the keyboard lands on. Only the board's own scrollers move, never the page.
+  // The bar, the filters and the notice step aside by what the panel covers (--rl-cover); the columns run on under it.
   const openedNow = useRef(opened);
   openedNow.current = opened;
+  const reveal = useRef<(card: HTMLElement | undefined) => void>(() => {});
   useEffect(() => {
     const app = root.current?.closest<HTMLElement>(".ui-as-app") ?? null;
-    const keep = () => {
-      const card = openedNow.current === null ? undefined : nodes.current.get(openedNow.current);
+    /** Where the panel's left edge comes to rest (its box, not where it is mid-slide) – null when it is not over the board */
+    const panelEdge = () => {
+      const panel = app?.querySelector<HTMLElement>(":scope > .ui-as-panel");
+      return app && panel && app.dataset.panel === "open" && app.offsetWidth > MODAL_BELOW ? app.getBoundingClientRect().right - panel.offsetWidth : null;
+    };
+    const show = (card: HTMLElement | undefined) => {
       const row = card?.closest<HTMLElement>(".rl-columns");
       const list = card?.closest<HTMLElement>(".rl-col__cards");
       if (!card || !row || !list) return;
       const c = card.getBoundingClientRect();
       const r = row.getBoundingClientRect();
-      // Where the panel's left edge comes to rest (its box, not where it is mid-slide)
-      const panel = app?.querySelector<HTMLElement>(":scope > .ui-as-panel");
-      const over = app && panel && app.dataset.panel === "open" && app.offsetWidth > MODAL_BELOW;
       const left = r.left + EDGE;
-      const right = Math.min(r.right, over ? app.getBoundingClientRect().right - panel.offsetWidth : r.right) - EDGE;
+      const right = Math.min(r.right, panelEdge() ?? r.right) - EDGE;
       // Too little room for the whole card: its start wins
       const dx = c.left < left ? c.left - left : c.right > right ? Math.min(c.right - right, c.left - left) : 0;
       if (Math.abs(dx) >= 1) row.scrollTo({ left: row.scrollLeft + dx, behavior: reduced() || app?.hasAttribute("data-resizing") ? "auto" : "smooth" });
@@ -142,13 +145,20 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
       if (c.top < l.top) list.scrollTop -= l.top - c.top;
       else if (c.bottom > l.bottom) list.scrollTop += c.bottom - l.bottom;
     };
+    reveal.current = show;
+    const keep = () => {
+      const el = root.current;
+      const edge = panelEdge();
+      if (el) el.style.setProperty("--rl-cover", `${edge === null ? 0 : Math.max(0, Math.round(el.getBoundingClientRect().right - edge))}px`);
+      show(openedNow.current === null ? undefined : nodes.current.get(openedNow.current));
+    };
     keep();
     if (!root.current) return;
     const watch = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(keep);
     watch?.observe(root.current);
-    // The shell says on its own element when the panel opens and how wide it is
+    // The shell says on its own element when the panel opens and how wide it and the sidebar are
     const shell = app && typeof MutationObserver !== "undefined" ? new MutationObserver(keep) : null;
-    if (app) shell?.observe(app, { attributes: true, attributeFilter: ["data-panel", "style"] });
+    if (app) shell?.observe(app, { attributes: true, attributeFilter: ["data-panel", "data-collapsed", "style"] });
     return () => {
       watch?.disconnect();
       shell?.disconnect();
@@ -179,6 +189,10 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
         role="button"
         aria-label={`#${card.number} ${card.title}, ${columnLabel[card.target]}`}
         onClick={() => onOpen(card.number)}
+        onFocus={(e) => {
+          // The keyboard landed on a card under the panel: it comes out from under it
+          if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) reveal.current(e.currentTarget);
+        }}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
           e.preventDefault();
