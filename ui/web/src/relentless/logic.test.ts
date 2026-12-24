@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cardsOf, formatRoute, inColumn, initialsOf, isStale, markersOf, otherLabels, parseRoute, pollDue, relativeTime, safeGitHubUrl, shownColumns } from "./logic.ts";
+import { cardsOf, formatRoute, inColumn, initialsOf, isStale, markersOf, otherLabels, parseRoute, pollDue, relativeTime, roomAt, safeGitHubUrl, shownColumns } from "./logic.ts";
 import type { Issue } from "./types.ts";
 
 const issue = (number: number, over: Partial<Issue> = {}): Issue => ({
@@ -46,6 +46,16 @@ test("columns order by number, done by latest change", () => {
   assert.deepEqual(inColumn(list, "done").map((c) => c.number), [2, 1]);
 });
 
+test("a done issue with no time of change yet does not break the order: it goes last, by number", () => {
+  const list = [
+    issue(7, { column: "done", updatedAt: null }),
+    issue(1, { column: "done", updatedAt: "2026-12-02T00:00:00Z" }),
+    issue(3, { column: "done", updatedAt: null }),
+    issue(2, { column: "done", updatedAt: "2026-12-05T00:00:00Z" }),
+  ];
+  assert.deepEqual(inColumn(list, "done").map((c) => c.number), [2, 1, 3, 7]);
+});
+
 test("the No state column shows only while it holds a card", () => {
   assert.deepEqual(shownColumns([issue(1)]), ["todo", "in-progress", "review", "blocked", "done"]);
   assert.equal(shownColumns([issue(1, { column: "none", anomaly: "missing-state", labels: [] })]).at(-1), "none");
@@ -65,6 +75,7 @@ test("relative time", () => {
   assert.equal(relativeTime("2026-12-21T12:00:00Z", now), "2 d ago");
   assert.equal(relativeTime("2026-11-01T12:00:00Z", now), "2026-11-01");
   assert.equal(relativeTime("not a date", now), "");
+  assert.equal(relativeTime(null, now), "");
 });
 
 test("the board is stale without a sync, or after 12 minutes", () => {
@@ -107,4 +118,23 @@ test("the board is asked for every minute with the stream open and three times a
   assert.equal(pollDue(false, 5_000), false);
   assert.equal(pollDue(false, 19_500), true);
   assert.equal(pollDue(false, 20_000), true);
+});
+
+test("the sidebar and the issue panel leave one column of the board in sight", () => {
+  // Plenty of room: the plain limits
+  assert.deepEqual(roomAt(1265, 272, false), { sidebar: { default: 272, min: 220, max: 380 }, panel: { default: 480, min: 360, max: 709 } });
+  assert.deepEqual(roomAt(1920, 380, false).panel, { default: 480, min: 360, max: 720 });
+  // Just past the drawers: the panel has one width, and the handle says that width
+  assert.deepEqual(roomAt(901, 272, false), { sidebar: { default: 272, min: 220, max: 297 }, panel: { default: 345, min: 345, max: 345 } });
+  // A sidebar dragged wide earlier counts as its limit of the moment
+  assert.deepEqual(roomAt(901, 380, false).panel, { default: 320, min: 320, max: 320 });
+  // Folded to its icons it frees the room
+  assert.deepEqual(roomAt(901, 380, true).panel, { default: 480, min: 360, max: 569 });
+  // The drawers have the shell's own widths
+  assert.deepEqual(roomAt(900, 272, false), { sidebar: { default: 272, min: 220, max: 380 }, panel: { default: 480, min: 360, max: 720 } });
+  for (const width of [901, 960, 1024, 1265, 1440, 2200])
+    for (const side of [220, 272, 380]) {
+      const { sidebar, panel } = roomAt(width, side, false);
+      assert.ok(width - Math.min(side, sidebar.max) - panel.max >= 284, `${width}/${side}`);
+    }
 });

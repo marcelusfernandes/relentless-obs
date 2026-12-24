@@ -35,7 +35,8 @@ export type Issue = {
   milestone: number | null;
   pr: PullRequest | null;
   createdAt: string;
-  updatedAt: string;
+  /** Null until the first sync with GitHub has written the issue's times */
+  updatedAt: string | null;
 };
 
 export type Board = {

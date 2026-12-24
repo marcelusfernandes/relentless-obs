@@ -50,7 +50,7 @@ export function MilestonesPage({ repo, milestones, loading, onOpen, account }: {
         {account}
       </PageBar>
       {loading ? (
-        <Loading label="Loading milestones" className="rl-ms-list">
+        <Loading label={t.loadingMilestones} className="rl-ms-list">
           {[220, 180, 240].map((w) => (
             <div key={w} className="rl-ms" data-skel="">
               <Skeleton width={w} height={12} />
@@ -132,6 +132,29 @@ export const LoginPage = ({ href, failed, onRetry }: { href: string; failed: boo
         <Button icon={<Icon icon={GithubIcon} size={16} />} onClick={() => window.location.assign(href)}>
           {t.loginButton}
         </Button>
+      )}
+    </div>
+  </main>
+);
+
+/**
+ * Shown instead of the app from the moment the person asks to sign out. It holds no data. While the service has not
+ * confirmed the sign-out it does not say "signed out": the session may still be open on this browser.
+ */
+export const SignOutPage = ({ failed, onRetry }: { failed: boolean; onRetry: () => void }) => (
+  <main className="rl-login">
+    <div className="rl-login__card" role={failed ? "alert" : "status"}>
+      <span className="rl-login__mark" aria-hidden="true">
+        R
+      </span>
+      <h1>{failed ? t.signOutFailedTitle : t.signingOut}</h1>
+      {failed && (
+        <>
+          <p>{t.signOutFailedText}</p>
+          <Button variant="secondary" onClick={onRetry}>
+            {t.retry}
+          </Button>
+        </>
       )}
     </div>
   </main>

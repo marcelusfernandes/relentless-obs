@@ -45,13 +45,15 @@ never be deployed and is not part of `dist/`.
 | `src/relentless/types.ts` | The shapes of the contract |
 | `src/relentless/api.ts` | The only place that calls the server |
 | `src/relentless/use-board.ts` | Loads the board, refetches on a server event, every 60 s (every 20 s while the event stream is down), and when the tab comes back |
-| `src/relentless/logic.ts` | Pure helpers: columns, markers, filters, routes, the stale rule. Tested in `logic.test.ts` |
+| `src/relentless/logic.ts` | Pure helpers: columns, markers, filters, routes, the stale rule, the room left for the sidebar and the panel (`roomAt`). Tested in `logic.test.ts` |
+| `src/relentless/comments.ts` | Comments being written and sent, kept by issue: the draft, the send in flight and its answer stay with their issue. No React. Tested in `comments.test.ts` |
+| `src/relentless/use-comments.ts` | Gives that store to the screens |
 | `src/relentless/strings.ts` | Every sentence the UI shows, in one file |
 | `src/relentless/board.tsx` | Board page |
 | `src/relentless/issue-panel.tsx` | Issue panel: facts, description, timeline, comment box. It opens over the board from the right (the shell's work area as a drawer, styled in the last block of `styles.ts`); Escape closes it. A comment being written is kept per issue, in memory only, until it is sent or the person signs out or reloads. The panel never covers the sidebar or the last 284 px of the board, and the bar, the filters and the notice step aside by what it covers |
-| `src/relentless/pages.tsx` | Milestones, Dashboard placeholder, sign-in page, account menu |
+| `src/relentless/pages.tsx` | Milestones, Dashboard placeholder, sign-in page, sign-out page, account menu |
 | `src/relentless/styles.ts` | Styles of our own screens, built on the shell's variables |
-| `src/relentless/shell-fit.ts` | Switches off the shell's sample menus and search (see Known gaps) |
+| `src/relentless/shell-fit.ts` | Fits the shell from outside: switches off its sample menus and search, sets the limits of its two drag handles to the width of the moment, never lets the panel open empty (see Known gaps) |
 | `src/relentless/marks.tsx` | State mark, initials avatar, label badges |
 | `mock/server.mjs` | Stand-in for the service |
 
@@ -71,6 +73,19 @@ Rules the code keeps:
   glides to its column. With "reduce motion" on, it just moves.
 - **Stale data is said out loud**: a notice appears when the last sync with GitHub
   is older than 12 minutes or a refresh fails.
+- **An open issue says when it is stale too**: if its refresh fails, the panel
+  keeps what it has, says that it may be out of date and offers another try.
+- **A comment belongs to its issue.** Its text, the send in flight and the
+  answer ("posted" or the error) stay with the issue they were written on,
+  whatever is on screen when the answer comes. One send at a time per issue.
+- **Signed out means confirmed.** Signing out takes the data off the screen at
+  once and shows the sign-in page only after the service confirmed it (`204`,
+  or `401` when the session was already over). Otherwise a page says that the
+  browser may still be signed in and offers another try.
+- **The board keeps at least one column beside the panel** on wide screens: the
+  sidebar and the panel can be dragged only as far as that leaves room
+  (`roomAt`). With little room the bar drops the repository name, the sync
+  badge and the counters.
 
 Addresses: `#/board`, `#/board?milestone=3`, `#/board?milestone=none`,
 `#/issues/142`, `#/milestones`, `#/dashboard`.
@@ -149,7 +164,7 @@ Open points, for a human:
    menu with "Sign out" sits in the page bar. A reviewer may prefer a small
    patch of the copied file instead; that trades easy pack updates for less
    workaround code.
-2. **One JavaScript file of about 690 kB (190 kB gzipped).** Most of it is the
+2. **One JavaScript file of about 705 kB (193 kB gzipped).** Most of it is the
    App Shell. Fine for an internal tool; splitting it is possible later.
 3. **Description and comments are plain text.** Markdown is not rendered in cut 1.
 4. **Not proven against GitHub or the host yet.** The app has run against the
@@ -158,3 +173,11 @@ Open points, for a human:
    real webhook timing and the deployed host are still to be tested.
 5. **UI text is English**, all of it in `strings.ts`. Another language is a
    change to that one file.
+6. **Epics are only hidden.** The cut asks for epics as a filter or grouper. The
+   contract has `isEpic` and no link from an issue to its epic, so the app
+   cannot group by epic yet. That needs the service first.
+7. **The sidebar handle can announce a stale width.** After the sidebar was
+   dragged wide and the window then shrinks, the sidebar is drawn narrower (it
+   has to leave room for a column), while the shell's handle still announces
+   the dragged value until it is moved again. The shell keeps that number to
+   itself, and its file stays an unchanged copy.

@@ -24,6 +24,8 @@ const SETTLE_MS = 900;
 const EDGE = 12;
 /** Up to this width of the app the shell shows the panel as a modal drawer over a scrim (its NARROW): nothing to keep clear */
 const MODAL_BELOW = 900;
+/** With less of the board than this left beside the panel, the bar shows only what it must (styles.ts, data-tight) */
+const TIGHT_BELOW = 440;
 
 /** Arrow keys move between the buttons of a tab list and pick the one they land on */
 const arrowPick = (e: KeyboardEvent<HTMLElement>) => {
@@ -150,8 +152,16 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
     const keep = () => {
       const el = root.current;
       const edge = panelEdge();
-      if (el) el.style.setProperty("--rl-cover", `${edge === null ? 0 : Math.max(0, Math.round(el.getBoundingClientRect().right - edge))}px`);
-      show(openedNow.current === null ? undefined : nodes.current.get(openedNow.current));
+      if (el) {
+        const box = el.getBoundingClientRect();
+        const cover = edge === null ? 0 : Math.max(0, Math.round(box.right - edge));
+        el.style.setProperty("--rl-cover", `${cover}px`);
+        el.toggleAttribute("data-tight", cover > 0 && box.width - cover < TIGHT_BELOW);
+      }
+      // The card the keyboard is on comes first: it must never end up under the panel. Without one, the opened card.
+      const at = document.activeElement;
+      const focused = at instanceof HTMLElement && at.matches(".rl-card:focus-visible") && el?.contains(at) ? at : undefined;
+      show(focused ?? (openedNow.current === null ? undefined : nodes.current.get(openedNow.current)));
     };
     keep();
     if (!root.current) return;
@@ -219,7 +229,7 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
             {ms && <span className="rl-card__ms">{ms.title}</span>}
           </span>
           {card.pr && (
-            <span className="rl-card__pr" data-ci={card.pr.ci} data-state={card.pr.state} title={`Pull request #${card.pr.number}, ${prStateText[card.pr.state]} · ${ciText[card.pr.ci]}`}>
+            <span className="rl-card__pr" data-ci={card.pr.ci} data-state={card.pr.state} title={t.pullRequestTitle(card.pr.number, prStateText[card.pr.state], ciText[card.pr.ci])}>
               <Icon icon={GitPullRequestIcon} size={13} />
               {card.pr.number}
               <i aria-hidden="true" />
@@ -240,7 +250,7 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
         </span>
         <span className="rl-bar__tools">
           {board && (
-            <span className="rl-bar__sync" title={board.lastIngestAt ? `Last sync with GitHub: ${board.lastIngestAt}` : t.neverSynced}>
+            <span className="rl-bar__sync" title={board.lastIngestAt ? t.lastSync(board.lastIngestAt) : t.neverSynced}>
               <Badge tone={live ? "success" : "neutral"} live={live} dot={!live}>
                 {live ? t.live : t.polling}
               </Badge>
@@ -270,7 +280,7 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
       </header>
 
       <div className="rl-toolbar">
-        <span className="rl-scopes" role="tablist" aria-label="Issues" onKeyDown={arrowPick}>
+        <span className="rl-scopes" role="tablist" aria-label={t.issuesScope} onKeyDown={arrowPick}>
           <button type="button" role="tab" aria-selected={!onlyPending} tabIndex={!onlyPending ? 0 : -1} onClick={() => setOnlyPending(false)}>
             {t.allIssues}
             {!loading && <span>{all.length}</span>}
@@ -336,7 +346,7 @@ export function BoardPage({ state, milestone, onMilestone, opened, onOpen, accou
                   {!loading && <span className="rl-count">{list.length}</span>}
                 </header>
                 {loading ? (
-                  <Loading label={`Loading ${columnLabel[column]}`} className="rl-col__cards">
+                  <Loading label={t.loadingColumn(columnLabel[column])} className="rl-col__cards">
                     {skelCards[ci % skelCards.length].map((w, i) => (
                       <SkelCard key={i} w={w} />
                     ))}

@@ -1,8 +1,9 @@
 /*
  * The panel of one issue. It opens over the board from the right (the shell's work area as a drawer): what it is, where it stands, its whole history in one list
  * (label changes and comments, oldest first) and a box to comment.
- * What is typed in the box waits for its issue (in memory, until it is sent or the person signs out), so another card
- * or Escape never drops it.
+ * What is typed in the box, the send on its way and its outcome belong to their issue and are kept above the panel
+ * (comments.ts), until the comment is sent or the person signs out. So another card or Escape never drops the words,
+ * and an answer that comes back late shows on its own issue only.
  * The activity list and the reply box follow the issue view of the affectUI `kanban` screen.
  * Text from GitHub is always drawn as text – never as HTML.
  */
@@ -11,11 +12,12 @@ import { Alert02Icon, ArrowUp02Icon, GitPullRequestIcon, LinkSquare02Icon, Refre
 import { Badge } from "@/components/ui/badge-clean";
 import { Button } from "@/components/ui/button-clean";
 import { EmptyState, Icon, Loading, Skeleton } from "@/components/ui/app-shell";
-import { ApiError, getIssue, isUnauthorized, postComment } from "./api.ts";
+import { ApiError, getIssue, isUnauthorized } from "./api.ts";
+import type { Comments } from "./comments.ts";
 import { markersOf, needsDecision, otherLabels, relativeTime, safeGitHubUrl } from "./logic.ts";
 import { AnomalyBadge, Avatar, Marker, StateMark } from "./marks.tsx";
 import { ciText, columnLabel, eventText, prStateText, t } from "./strings.ts";
-import type { IssueDetail, Me, Milestone, TimelineItem } from "./types.ts";
+import type { IssueDetail, Milestone, TimelineItem } from "./types.ts";
 
 const MAX_COMMENT = 65_536;
 
@@ -71,70 +73,56 @@ export type IssuePanelProps = {
   /** The issue to show – nothing is open without it */
   number: number | null;
   /** Changes when the board saw the issue change – the panel then reads it again */
-  stamp: string | undefined;
-  me: Me;
+  stamp: string | null | undefined;
   milestones: Milestone[];
   now: number;
   onUnauthorized: () => void;
   /** Escape asks to close the panel */
   onClose: () => void;
-  /** Comments not sent yet, by issue number. The caller keeps the map, so it outlives the panel and ends with the session. */
-  drafts: Map<number, string>;
+  /** The comments of this session, by issue: what is in each box, what is on its way, what came back */
+  comments: Comments;
 };
 
-/** How long "Comment posted" stays under the box, in milliseconds */
-const POSTED_FOR = 4000;
-
-export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized, onClose, drafts }: IssuePanelProps) {
+export function IssuePanel({ number, stamp, milestones, now, onUnauthorized, onClose, comments }: IssuePanelProps) {
   const [issue, setIssue] = useState<IssueDetail | null>(null);
   const [error, setError] = useState<"gone" | "failed" | null>(null);
+  // A later read failed: the issue on screen is the last good one, and the panel says so
+  const [stale, setStale] = useState(false);
   const [round, setRound] = useState(0);
   const [long, setLong] = useState(false);
-  const [draft, setDraftText] = useState(() => (number === null ? "" : (drafts.get(number) ?? "")));
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [posted, setPosted] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
+  // The comment of this issue, and of no other: an answer for an issue left behind changes nothing here
+  const mine = comments.of(number ?? 0);
+  const { draft, sending, posted } = mine;
 
-  // Another issue: start clean. The draft belongs to the issue it was written for, and waits there.
+  // Another issue: start clean
   useEffect(() => {
     setIssue(null);
     setError(null);
+    setStale(false);
     setLong(false);
-    setDraftText(number === null ? "" : (drafts.get(number) ?? ""));
-    setSendError(null);
-    setPosted(false);
-  }, [number, drafts]);
-  const setDraft = (issueNumber: number, text: string) => {
-    if (text.trim()) drafts.set(issueNumber, text);
-    else drafts.delete(issueNumber);
-    setDraftText(text);
-  };
-  useEffect(() => {
-    if (!posted) return;
-    const timer = window.setTimeout(() => setPosted(false), POSTED_FOR);
-    return () => window.clearTimeout(timer);
-  }, [posted]);
+  }, [number]);
   // The send button goes off once the box is empty, which drops the keyboard focus on the page. Take it back to the box,
   // and only then show the end of the history: moving the focus stops a scroll that is on its way.
+  // Only for a send of the issue on screen that ended while it was on screen.
   const box = useRef<HTMLTextAreaElement>(null);
-  const wasSending = useRef(false);
-  const showEnd = useRef(false);
+  const last = useRef({ number, sending });
   useEffect(() => {
-    if (wasSending.current && !sending) {
-      const at = document.activeElement;
-      if (!at || at === document.body || (at as HTMLButtonElement).disabled) box.current?.focus({ preventScroll: true });
-      if (showEnd.current) {
-        const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        end.current?.scrollIntoView({ block: "end", behavior: calm ? "auto" : "smooth" });
-      }
-      showEnd.current = false;
+    const was = last.current;
+    last.current = { number, sending };
+    if (was.number !== number || !was.sending || sending) return;
+    const at = document.activeElement;
+    if (!at || at === document.body || (at as HTMLButtonElement).disabled) box.current?.focus({ preventScroll: true });
+    if (posted) {
+      const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      end.current?.scrollIntoView({ block: "end", behavior: calm ? "auto" : "smooth" });
     }
-    wasSending.current = sending;
-  }, [sending]);
+  }, [number, sending, posted]);
 
+  const book = useRef(comments);
+  book.current = comments;
   useEffect(() => {
     if (number === null) return;
     const abort = new AbortController();
@@ -142,12 +130,22 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
       .then((next) => {
         setIssue(next);
         setError(null);
+        setStale(false);
+        book.current.seen(next.number, new Set(next.timeline.map((x) => x.id)));
       })
       .catch((e: unknown) => {
         if (abort.signal.aborted) return;
         if (isUnauthorized(e)) unauthorized.current();
-        // A failed refresh keeps the issue on screen; only a failed first read shows the error.
-        else setError((was) => (e instanceof ApiError && e.status === 404 ? "gone" : (was ?? "failed")));
+        else if (e instanceof ApiError && e.status === 404) {
+          // It left the repository (deleted or moved): nothing of it stays on screen
+          setIssue(null);
+          setError("gone");
+        }
+        else {
+          // A failed refresh keeps the issue on screen and says it may be out of date; a failed first read shows the error
+          setError((was) => was ?? "failed");
+          setStale(true);
+        }
       });
     return () => abort.abort();
   }, [number, stamp, round]);
@@ -192,7 +190,7 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
         </div>
       );
     return (
-      <Loading label={`Loading issue #${number}`} className="rl-panel">
+      <Loading label={t.loadingIssue(number)} className="rl-panel">
         <Skeleton width={64} height={10} />
         <Skeleton width="80%" height={18} />
         <Skeleton width="100%" height={10} />
@@ -202,25 +200,9 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
     );
   }
 
-  const send = async () => {
-    const body = draft.trim();
-    if (!body || sending) return;
-    setSending(true);
-    setSendError(null);
-    setPosted(false);
-    try {
-      const item = await postComment(issue.number, body, me.csrfToken);
-      setIssue((was) => (was && was.number === issue.number && !was.timeline.some((x) => x.id === item.id) ? { ...was, timeline: [...was.timeline, item] } : was));
-      setDraft(issue.number, "");
-      setPosted(true);
-      showEnd.current = true;
-    } catch (e) {
-      if (isUnauthorized(e)) unauthorized.current();
-      else setSendError(e instanceof ApiError && e.status === 403 ? t.sessionExpired : t.commentFailed);
-    } finally {
-      setSending(false);
-    }
-  };
+  const send = () => void comments.send(issue.number);
+  // Comments posted from here show at once, until the issue's history brings them itself
+  const timeline = mine.added.length ? [...issue.timeline, ...mine.added.filter((a) => !issue.timeline.some((x) => x.id === a.id))] : issue.timeline;
 
   const markers = markersOf(issue.labels);
   const labels = otherLabels(issue.labels);
@@ -240,6 +222,14 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
         </GitHubLink>
       </header>
       <h2 className="rl-panel__title">{issue.title}</h2>
+      {stale && (
+        <p className="rl-panel__stale" role="status">
+          <span>{t.issueStale}</span>
+          <button type="button" onClick={() => setRound((r) => r + 1)}>
+            {t.retry}
+          </button>
+        </p>
+      )}
       {(markers.length > 0 || issue.anomaly || issue.state === "closed") && (
         <span className="rl-panel__marks">
           {issue.state === "closed" && <Badge tone="neutral">{t.closed}</Badge>}
@@ -310,7 +300,7 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
       <section className="rl-panel__section" aria-label={t.activity}>
         <h3>{t.activity}</h3>
         <ol className="rl-log">
-          {issue.timeline.map((item) => (
+          {timeline.map((item) => (
             <Entry key={item.id} item={item} now={now} />
           ))}
         </ol>
@@ -336,24 +326,24 @@ export function IssuePanel({ number, stamp, me, milestones, now, onUnauthorized,
             rows={3}
             maxLength={MAX_COMMENT}
             readOnly={sending}
-            onChange={(e) => (setPosted(false), setDraft(issue.number, e.target.value))}
+            onChange={(e) => comments.write(issue.number, e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
-                void send();
+                send();
               }
             }}
           />
           <span className="rl-reply__bar">
             <small>{t.commentHint}</small>
-            <Button size="sm" loading={sending} disabled={!draft.trim()} iconRight={<Icon icon={ArrowUp02Icon} size={14} />} onClick={() => void send()}>
+            <Button size="sm" loading={sending} disabled={!draft.trim()} iconRight={<Icon icon={ArrowUp02Icon} size={14} />} onClick={send}>
               {t.comment}
             </Button>
           </span>
         </div>
-        {sendError && (
+        {mine.error && (
           <p className="rl-reply__error" role="alert">
-            {sendError}
+            {mine.error === "forbidden" ? t.sessionExpired : t.commentFailed}
           </p>
         )}
         {/* Said inside the panel, next to the box: on narrow screens the panel covers the page and anything shown there */}

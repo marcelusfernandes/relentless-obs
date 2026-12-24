@@ -12,7 +12,7 @@ export const css = /* css */ `
 .rl-bar__path { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: var(--muted); white-space: nowrap; }
 .rl-bar__path > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rl-bar__path i { font-style: normal; color: var(--faint); }
-.rl-bar__path b { font-weight: 500; color: var(--ink); }
+.rl-bar__path b { flex: none; font-weight: 500; color: var(--ink); }
 .rl-bar__tools { display: flex; flex: none; align-items: center; gap: 6px; }
 .rl-bar__sync { display: inline-flex; margin-right: 4px; }
 .rl-bar__menu .ui-as-menu { min-width: 220px; }
@@ -107,6 +107,10 @@ a.rl-panel__link:hover, a.rl-panel__pr:hover { color: var(--ink); text-decoratio
 .rl-panel__hint { margin: 0 0 8px; font-size: 12px; color: var(--faint); }
 .rl-panel__hint[data-after-log] { margin: 8px 0 0; }
 .rl-panel__hint a { color: inherit; text-decoration: underline; }
+/* The last read of the issue failed: what is on screen is the read before it */
+.rl-panel__stale { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; margin: 0; padding: 7px 8px 7px 12px; border-radius: calc(var(--aui-radius, 7px) + 2px); background: color-mix(in srgb, var(--aui-amber, #e8b000) 12%, transparent); font-size: 12.5px; line-height: 18px; color: var(--ink); }
+.rl-panel__stale button { flex: none; padding: 3px 8px; border-radius: calc(var(--aui-radius-sm, 5px) + 2px); font-size: 12.5px; font-weight: 500; color: var(--ink); }
+.rl-panel__stale button:hover { background: var(--hover); }
 
 /* Activity: changes as quiet lines, comments as cards */
 .rl-log { display: flex; flex-direction: column; gap: 10px; margin: 2px 0 14px; padding: 0; list-style: none; }
@@ -170,7 +174,12 @@ a.rl-panel__link:hover, a.rl-panel__pr:hover { color: var(--ink); text-decoratio
 /* However wide it is dragged, the panel leaves the sidebar and one column of the board (284 px) in sight. Set here,
    outside the query: the app is the query's container, and a container's own rules cannot sit inside its query. */
 .rl-app.ui-as-app { --rl-panel: min(var(--panel-w, 480px), max(320px, 100% - var(--side-col) - 284px)); }
+/* The sidebar gives way first: however wide it was dragged, it leaves room for the panel at its narrowest (320 px)
+   and that one column. logic.ts (roomAt) gives the drag handles the same limits. */
+.rl-app.ui-as-app:not([data-collapsed]) { --side-col: min(var(--side-w, 272px), max(220px, 100% - 604px)); }
 @container ui-as (width > 900px) {
+  .rl-app.ui-as-app:not([data-collapsed]) > .ui-as-side { width: 100%; }
+  .rl-app.ui-as-app:not([data-collapsed]) > .ui-as-resizer[data-edge="left"] { left: calc(var(--side-col) - 6px); }
   .rl-app.ui-as-app[data-panel] > .ui-as-main { margin-right: var(--frame-gap); }
   .rl-app.ui-as-app > .ui-as-panel { grid-area: auto; position: absolute; z-index: 50; top: 0; right: 0; bottom: 0; width: var(--rl-panel); max-width: calc(100% - 56px); margin: 0; padding: 10px 12px; border: 0; border-radius: calc(var(--aui-radius-lg, 10px) + 8px) 0 0 calc(var(--aui-radius-lg, 10px) + 8px); background: var(--panel); box-shadow: 0 0 0 0.5px var(--line-strong), 0 24px 48px -12px rgba(0, 0, 0, 0.28); }
   .rl-app.ui-as-app[data-panel="closed"] > .ui-as-panel { opacity: 1; translate: calc(100% + 24px) 0; transition: translate 380ms var(--ease), visibility 0s 380ms; }
@@ -185,6 +194,10 @@ a.rl-panel__link:hover, a.rl-panel__pr:hover { color: var(--ink); text-decoratio
   .rl-app.ui-as-app[data-panel="open"] .rl-toolbar { padding-right: calc(12px + var(--rl-cover, 0px)); }
   .rl-app.ui-as-app[data-panel="open"] .rl-notice { margin-right: calc(12px + var(--rl-cover, 0px)); }
   .rl-app.ui-as-app[data-panel="open"] .rl-fill { padding-right: calc(12px + var(--rl-cover, 0px)); }
+  /* Little of the board left beside the panel (board.tsx marks it): the bar keeps where you are, the milestone and
+     the account, and drops the rest, so nothing in it runs into its neighbour */
+  .rl-board[data-tight] .rl-bar__sync, .rl-board[data-tight] .rl-bar__path > :is(span, i), .rl-board[data-tight] .rl-scopes button span { display: none; }
+  .rl-board[data-tight] .rl-tool { max-width: 150px; }
   /* The columns run on under the panel, with room to scroll them out from under it. That room adds no width to the
      row (the margins take it back), so the columns keep their size; it only lengthens what can be scrolled. Closing
      gives it back in step. */

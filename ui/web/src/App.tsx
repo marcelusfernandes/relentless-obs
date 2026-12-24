@@ -6,14 +6,16 @@ import { getMe, isUnauthorized, loginUrl, logout } from "@/relentless/api.ts";
 import { BoardPage } from "@/relentless/board.tsx";
 import { IssuePanel } from "@/relentless/issue-panel.tsx";
 import { formatRoute, needsDecision, parseRoute, type Route } from "@/relentless/logic.ts";
-import { Account, DashboardPage, LoginPage, MilestonesPage } from "@/relentless/pages.tsx";
-import { useShellFit } from "@/relentless/shell-fit.ts";
+import { Account, DashboardPage, LoginPage, MilestonesPage, SignOutPage } from "@/relentless/pages.tsx";
+import { usePanelNeverEmpty, useShellFit, useShellRoom } from "@/relentless/shell-fit.ts";
 import { t } from "@/relentless/strings.ts";
 import { css, loginCss } from "@/relentless/styles.ts";
 import type { Me } from "@/relentless/types.ts";
 import { useBoard } from "@/relentless/use-board.ts";
+import { useComments } from "@/relentless/use-comments.ts";
 
-type Session = { status: "loading" } | { status: "anonymous" } | { status: "failed" } | { status: "ready"; me: Me };
+// "leaving": a sign-out is on its way. "stuck": it was not confirmed, so the session may still be open.
+type Session = { status: "loading" } | { status: "anonymous" } | { status: "failed" } | { status: "ready"; me: Me } | { status: "leaving" } | { status: "stuck" };
 
 function useRoute(): [Route, (next: Route) => void] {
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
@@ -40,8 +42,26 @@ export function App() {
   }, []);
   useEffect(check, [check]);
   const signedOut = useCallback(() => setSession({ status: "anonymous" }), []);
+  // Signing out takes the data off the screen at once, and says "signed out" only when the service confirmed it
+  // (or says the session is already over). Anything else may have left the session open: the page says so and
+  // offers another try, with the token read again, since a stale one is a reason for the refusal.
+  const signOut = useCallback((csrfToken?: string) => {
+    setSession({ status: "leaving" });
+    (csrfToken === undefined ? getMe().then((me) => logout(me.csrfToken)) : logout(csrfToken))
+      .then(() => setSession({ status: "anonymous" }))
+      .catch((e: unknown) => setSession({ status: isUnauthorized(e) ? "anonymous" : "stuck" }));
+  }, []);
 
   if (session.status === "loading") return null;
+  if (session.status === "leaving" || session.status === "stuck")
+    return (
+      <>
+        <style href="rl-login" precedence="default">
+          {loginCss}
+        </style>
+        <SignOutPage failed={session.status === "stuck"} onRetry={() => signOut()} />
+      </>
+    );
   if (session.status !== "ready")
     return (
       <>
@@ -51,14 +71,14 @@ export function App() {
         <LoginPage href={loginUrl} failed={session.status === "failed"} onRetry={check} />
       </>
     );
-  return <Signed me={session.me} onSignedOut={signedOut} />;
+  return <Signed me={session.me} onSignedOut={signedOut} onSignOut={() => signOut(session.me.csrfToken)} />;
 }
 
-function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
+function Signed({ me, onSignedOut, onSignOut }: { me: Me; onSignedOut: () => void; onSignOut: () => void }) {
   const [route, go] = useRoute();
   const state = useBoard(onSignedOut);
-  // Comments being written, by issue. Kept here so they outlive the panel; they go when the person signs out or reloads.
-  const drafts = useRef(new Map<number, string>()).current;
+  // Comments being written and sent, by issue. Kept here so they outlive the panel; they go when the person signs out or reloads.
+  const comments = useComments(me.csrfToken, onSignedOut);
   const { board } = state;
   const milestones = board?.milestones ?? [];
   const openMilestones = milestones.filter((m) => m.state === "open");
@@ -71,7 +91,7 @@ function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         title: route.issue === null ? t.issue : `#${route.issue}${issue ? ` ${issue.title}` : ""}`,
         icon: InboxIcon,
         content: (
-          <IssuePanel number={route.issue} stamp={issue?.updatedAt} me={me} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} drafts={drafts} />
+          <IssuePanel number={route.issue} stamp={issue?.updatedAt} milestones={milestones} now={state.now} onUnauthorized={onSignedOut} onClose={() => ws.state.close("p:issue")} comments={comments} />
         ),
       },
     ],
@@ -88,14 +108,20 @@ function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
     else ws.state.close("p:issue");
   });
 
-  useShellFit();
+  // The shell folds the panel away only while it has the work area. Another page keeps it until the issue's tab is
+  // closed: without that the panel would still be open, and empty, on the way back to the board.
+  const onBoard = route.page === "board";
+  const [held, setHeld] = useState(onBoard);
+  useEffect(() => {
+    const next = onBoard || ws.state.tabs.length > 0;
+    if (next !== held) setHeld(next);
+  });
 
-  const signOut = () => {
-    logout(me.csrfToken)
-      .catch(() => {})
-      .finally(onSignedOut);
-  };
-  const account = <Account me={me} onSignOut={signOut} />;
+  useShellFit();
+  usePanelNeverEmpty(ws.state.tabs.length, ws.state.reset);
+  const room = useShellRoom();
+
+  const account = <Account me={me} onSignOut={onSignOut} />;
 
   const pending = board ? board.issues.filter((i) => !i.isEpic && needsDecision(i)).length : 0;
   const nav: ShellNavItem[] = [
@@ -130,9 +156,10 @@ function Signed({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
       workspaceMeta={repo}
       sideCards={false}
       onNavigate={navigate}
-      workArea={route.page === "board" ? ws : undefined}
+      workArea={onBoard || held ? ws : undefined}
       panelTitle={t.issue}
-      panelWidth={{ default: 480, min: 360, max: 720 }}
+      sidebarWidth={room.sidebar}
+      panelWidth={room.panel}
       defaultPanelOpen={route.issue !== null}
     >
       <style href="rl-board" precedence="default">

@@ -83,11 +83,14 @@ add(112, "Sample: an issue with no state label", ["type:feat"]);
 add(113, "Sample: an issue with two state labels", ["state:todo", "state:review"]);
 add(114, "Sample: an epic is not a card", ["epic"], { milestone: 1 });
 add(115, "Sample: closed by hand with a stale state label", ["state:in-progress"], { state: "closed", updatedAt: minutesAgo(60 * 30) });
+add(116, "Sample: closed before the first sync wrote its times", ["state:done"], { updatedAt: null });
+add(117, "Sample: a state label that is not a column", ["state:paused", "type:feat"]);
 
 const STATES = ["todo", "in-progress", "review", "blocked", "done"];
 function shape(issue) {
-  const states = issue.labels.filter((l) => l.startsWith("state:")).map((l) => l.slice(6));
-  const known = states.length === 1 && STATES.includes(states[0]);
+  // As the service does: a `state:*` value that is not a column does not count, and the same label twice counts once
+  const states = [...new Set(issue.labels.filter((l) => l.startsWith("state:")).map((l) => l.slice(6)).filter((v) => STATES.includes(v)))];
+  const known = states.length === 1;
   return {
     number: issue.number,
     title: issue.title,
@@ -155,24 +158,40 @@ const send = (res, status, body, headers = {}) => {
 };
 const error = (res, status, code, message) => send(res, status, { error: code, ...(message ? { message } : {}) });
 
+// The limits of the service: a body of up to 512 KiB, which has 15 seconds to arrive
+const MAX_BODY_BYTES = 512 * 1024;
+const BODY_TIMEOUT_MS = 15_000;
 const readJson = (req) =>
   new Promise((done, fail) => {
     let size = 0;
     const chunks = [];
+    const late = setTimeout(() => fail(Object.assign(new Error("timeout"), { status: 408 })), BODY_TIMEOUT_MS);
     req.on("data", (c) => {
       size += c.length;
-      if (size > 200_000) fail(new Error("too large"));
-      else chunks.push(c);
+      if (size <= MAX_BODY_BYTES) chunks.push(c);
     });
     req.on("end", () => {
+      clearTimeout(late);
+      if (size > MAX_BODY_BYTES) return fail(new Error("too large"));
       try {
         done(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch (e) {
         fail(e);
       }
     });
-    req.on("error", fail);
+    req.on("error", (e) => (clearTimeout(late), fail(e)));
   });
+
+// A request that changes something must come from the page itself (its `Origin` is the address the browser asked,
+// which Vite's proxy keeps in `Host`) and carry the session's CSRF token. The service checks in this order too.
+const sameOrigin = (req) => {
+  try {
+    return new URL(req.headers.origin ?? "").host === req.headers.host;
+  } catch {
+    return false;
+  }
+};
+const mayWrite = (req, session) => sameOrigin(req) && req.headers["x-csrf-token"] === session.csrf;
 
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json", ".woff2": "font/woff2" };
 async function serveStatic(res, path) {
@@ -206,7 +225,7 @@ const server = createServer(async (req, res) => {
   }
   if (path === "/auth/logout" && req.method === "POST") {
     if (!session) return error(res, 401, "unauthorized");
-    if (req.headers["x-csrf-token"] !== session.csrf) return error(res, 403, "forbidden");
+    if (!mayWrite(req, session)) return error(res, 403, "forbidden");
     sessions.delete(cookieOf(req));
     res.writeHead(204, { "Set-Cookie": `rl_mock=; HttpOnly; SameSite=Lax; Path=${prefix || "/"}; Max-Age=0` });
     return res.end();
@@ -241,12 +260,12 @@ const server = createServer(async (req, res) => {
       if (!issue) return error(res, 404, "not_found");
       if (!match[2] && req.method === "GET") return send(res, 200, { ...shape(issue), author: issue.author, body: issue.body, timeline: issue.timeline, timelineTruncated: false });
       if (match[2] && req.method === "POST") {
-        if (req.headers["x-csrf-token"] !== session.csrf) return error(res, 403, "forbidden");
+        if (!mayWrite(req, session)) return error(res, 403, "forbidden");
         let body;
         try {
           body = (await readJson(req)).body;
-        } catch {
-          return error(res, 422, "invalid");
+        } catch (e) {
+          return e.status === 408 ? error(res, 408, "timeout") : error(res, 422, "invalid");
         }
         if (typeof body !== "string" || !body.trim() || body.length > 65_536) return error(res, 422, "invalid", "The comment is empty or too long.");
         // A comment and nothing else: no label changes, no run starts.

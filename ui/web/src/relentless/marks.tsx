@@ -2,7 +2,7 @@
 // The state ring follows the status marks of the affectUI `kanban` screen.
 import { Badge, type BadgeTone } from "@/components/ui/badge-clean";
 import { initialsOf } from "./logic.ts";
-import { anomalyText, columnLabel, markerText } from "./strings.ts";
+import { anomalyBadge, anomalyText, columnLabel, markerText } from "./strings.ts";
 import type { Anomaly, ColumnId } from "./types.ts";
 
 /** To do: an empty ring · in progress: a quarter · in review: a half · blocked: a bar across · done: a check · no state: a dashed ring */
@@ -55,6 +55,6 @@ export const Marker = ({ label }: { label: string }) => (
 
 export const AnomalyBadge = ({ anomaly }: { anomaly: Exclude<Anomaly, null> }) => (
   <Badge tone="neutral" title={anomalyText[anomaly]}>
-    {anomaly === "missing-state" ? "No state label" : "Several state labels"}
+    {anomalyBadge[anomaly]}
   </Badge>
 );

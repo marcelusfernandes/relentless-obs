@@ -33,6 +33,20 @@ export const ciText: Record<PullRequest["ci"], string> = {
 
 export const prStateText: Record<PullRequest["state"], string> = { open: "open", merged: "merged", closed: "closed" };
 
+/** The short name of an anomaly, on its badge. The whole sentence (anomalyText) is in the tooltip. */
+export const anomalyBadge: Record<Exclude<Anomaly, null>, string> = {
+  "missing-state": "No state label",
+  "multiple-states": "Several state labels",
+};
+
+/** How long ago something happened */
+export const ago = {
+  now: "just now",
+  minutes: (n: number) => `${n} min ago`,
+  hours: (n: number) => `${n} h ago`,
+  days: (n: number) => `${n} d ago`,
+};
+
 export const t = {
   app: "Relentless",
   board: "Board",
@@ -87,6 +101,16 @@ export const t = {
   commentPosted: "Comment posted",
   commentFailed: "The comment was not posted. Try again.",
   sessionExpired: "Your session ended. Reload the page and sign in again.",
+  issueStale: "Could not refresh this issue. What you see may be out of date.",
+  issuesScope: "Issues",
+  lastSync: (at: string) => `Last sync with GitHub: ${at}`,
+  pullRequestTitle: (number: number, state: string, ci: string) => `Pull request #${number}, ${state} · ${ci}`,
+  loadingColumn: (column: string) => `Loading ${column}`,
+  loadingIssue: (number: number) => `Loading issue #${number}`,
+  loadingMilestones: "Loading milestones",
+  signingOut: "Signing out…",
+  signOutFailedTitle: "You are not signed out yet",
+  signOutFailedText: "The service did not confirm the sign-out, so this browser may still be signed in. Try again before you leave this computer, or reload the page to go back to the board.",
   pendingWarning: "Commenting does not resume the agent. Resuming requires the decision (label human:decided).",
   closed: "Closed",
   due: "Due",

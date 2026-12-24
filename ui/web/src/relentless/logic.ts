@@ -1,4 +1,5 @@
 // Pure helpers of the board. No DOM, no network, so they run under `node --test`.
+import { ago } from "./strings.ts";
 import type { ColumnId, Issue } from "./types.ts";
 
 export const COLUMNS: ColumnId[] = ["todo", "in-progress", "review", "blocked", "done", "none"];
@@ -27,26 +28,29 @@ export function cardsOf(issues: Issue[], filter: BoardFilter): Issue[] {
   });
 }
 
-/** Cards of one column in a stable order: by issue number, and the done column with the latest change first. */
+/**
+ * Cards of one column in a stable order: by issue number, and the done column with the latest change first.
+ * An issue whose time of change is not known yet (no sync has written it) goes after the ones that have it.
+ */
 export function inColumn(cards: Issue[], column: ColumnId): Issue[] {
   const list = cards.filter((c) => c.column === column);
   return column === "done"
-    ? list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.number - b.number)
+    ? list.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "") || a.number - b.number)
     : list.sort((a, b) => a.number - b.number);
 }
 
 /** Columns the board draws: the five states always, "No state" only while it holds a card. */
 export const shownColumns = (cards: Issue[]): ColumnId[] => COLUMNS.filter((c) => c !== "none" || cards.some((i) => i.column === "none"));
 
-/** "just now", "5 min ago", "3 h ago", "2 d ago", then the date. */
-export function relativeTime(iso: string, now: number): string {
-  const then = Date.parse(iso);
+/** "just now", "5 min ago", "3 h ago", "2 d ago", then the date. Nothing for a time that is missing or not a date. */
+export function relativeTime(iso: string | null | undefined, now: number): string {
+  const then = iso ? Date.parse(iso) : Number.NaN;
   if (Number.isNaN(then)) return "";
   const s = Math.max(0, Math.round((now - then) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86_400) return `${Math.floor(s / 3600)} h ago`;
-  if (s < 7 * 86_400) return `${Math.floor(s / 86_400)} d ago`;
+  if (s < 60) return ago.now;
+  if (s < 3600) return ago.minutes(Math.floor(s / 60));
+  if (s < 86_400) return ago.hours(Math.floor(s / 3600));
+  if (s < 7 * 86_400) return ago.days(Math.floor(s / 86_400));
   return new Date(then).toISOString().slice(0, 10);
 }
 
@@ -110,3 +114,33 @@ const POLL_SLACK_MS = 1_000;
 /** Whether the board should be asked for again, `sinceLastMs` after the last request started. */
 export const pollDue = (streamOpen: boolean, sinceLastMs: number): boolean =>
   sinceLastMs >= (streamOpen ? POLL_MS : FALLBACK_POLL_MS) - POLL_SLACK_MS;
+
+/* ----- How much room the sidebar and the issue panel may take ----- */
+
+/** Up to this width of the app the shell shows sidebar and work area as drawers (its NARROW) */
+const NARROW = 900;
+/** One column of the board with its margins: what stays in sight beside the issue panel */
+const COLUMN = 284;
+/** The issue panel is never narrower than this */
+const PANEL_FLOOR = 320;
+export const SIDEBAR = { default: 272, min: 220, max: 380 };
+export const PANEL = { default: 480, min: 360, max: 720 };
+
+export type ShellRoom = { sidebar: { default: number; min: number; max: number }; panel: { default: number; min: number; max: number } };
+
+/**
+ * How wide the sidebar and the issue panel can be at this width of the app, so that one column of the board always
+ * stays in sight between them. The same numbers stand in styles.ts (--side-col, --rl-panel), which hold the layout;
+ * this gives the shell's drag handles the same limits, so the width a handle announces is the width the person gets.
+ * `sideWidth` is what the sidebar was dragged to; folded to its icons it takes 48 px.
+ */
+export function roomAt(appWidth: number, sideWidth: number, collapsed: boolean): ShellRoom {
+  if (appWidth <= NARROW) return { sidebar: SIDEBAR, panel: PANEL };
+  const sideMax = Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, appWidth - PANEL_FLOOR - COLUMN));
+  const side = collapsed ? 48 : Math.min(sideWidth, sideMax);
+  const room = Math.max(PANEL_FLOOR, appWidth - side - COLUMN);
+  return {
+    sidebar: { default: Math.min(SIDEBAR.default, sideMax), min: SIDEBAR.min, max: sideMax },
+    panel: { default: Math.min(PANEL.default, room), min: Math.min(PANEL.min, room), max: Math.min(PANEL.max, room) },
+  };
+}
