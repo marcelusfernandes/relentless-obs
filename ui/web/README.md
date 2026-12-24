@@ -78,32 +78,66 @@ Addresses: `#/board`, `#/board?milestone=3`, `#/board?milestone=none`,
 ## Design system
 
 Everything visible comes from the affectUI pack, "clean" style, inside its App
-Shell. The files in `src/components/ui/` are byte-for-byte copies, so an update
-of the pack is a file replacement. First 16 hex digits of each SHA-256:
+Shell. The files in `src/components/ui/` are copies of the pack, so an update
+of the pack is a file replacement. The free files are byte-for-byte copies. The
+three Pro files carry the affectUI Pro notice as line 1 and are byte-for-byte
+copies from line 2 on: **put the notice back after every replacement**
+(`src/pro-notice.test.ts` fails without it). First 16 hex digits of each
+SHA-256, of the file as it is here:
 
-| File | SHA-256 (start) |
-|---|---|
-| `app-shell.tsx` | `94d078a5c4131c89` |
-| `badge-clean.tsx` | `d5e6309addea4d8a` |
-| `button-clean.tsx` | `686046d5fbe47b1d` |
-| `command-menu-clean.tsx` | `1c8802c7c771d4d5` |
-| `context-menu-clean.tsx` | `9e266543fd06dfcd` |
-| `dropdown-menu-clean.tsx` | `275763b7527f9f77` |
-| `empty-state-clean.tsx` | `495f16a093feb816` |
-| `filter-menu-clean.tsx` | `4401ddf8546c4067` |
-| `icon-button-clean.tsx` | `ce35654ae863e861` |
-| `popover-clean.tsx` | `1115cc51917c9d69` |
-| `setup-guide-clean.tsx` | `4fbb24b69b082ecb` |
-| `skeleton-clean.tsx` | `1664e4f6df2a4965` |
-| `spinner-clean.tsx` | `e53e0798e1d6ad45` |
-| `text-field-clean.tsx` | `87a72ec504b23ff0` |
-| `tooltip-clean.tsx` | `248d67efb0b588fb` |
+| File | SHA-256 (start) | Licence |
+|---|---|---|
+| `app-shell.tsx` | `5f51c78a69b1f5ad` | Pro |
+| `badge-clean.tsx` | `d5e6309addea4d8a` | Free (MIT) |
+| `button-clean.tsx` | `686046d5fbe47b1d` | Free (MIT) |
+| `command-menu-clean.tsx` | `03c4b7cf48b8d1a7` | Pro |
+| `context-menu-clean.tsx` | `9e266543fd06dfcd` | Free (MIT) |
+| `dropdown-menu-clean.tsx` | `275763b7527f9f77` | Free (MIT) |
+| `empty-state-clean.tsx` | `495f16a093feb816` | Free (MIT) |
+| `filter-menu-clean.tsx` | `4401ddf8546c4067` | Free (MIT) |
+| `icon-button-clean.tsx` | `ce35654ae863e861` | Free (MIT) |
+| `popover-clean.tsx` | `1115cc51917c9d69` | Free (MIT) |
+| `setup-guide-clean.tsx` | `7e999afbaa50fd34` | Pro |
+| `skeleton-clean.tsx` | `1664e4f6df2a4965` | Free (MIT) |
+| `spinner-clean.tsx` | `e53e0798e1d6ad45` | Free (MIT) |
+| `text-field-clean.tsx` | `87a72ec504b23ff0` | Free (MIT) |
+| `tooltip-clean.tsx` | `248d67efb0b588fb` | Free (MIT) |
 
 The board, cards and panel follow the pack's `kanban` screen. The "new state in
 place, then glide" motion follows its `agent-inbox-board` screen.
 
-The pack includes paid (Pro) items. **Keep these files in a private repository**
-until the licence terms are checked by a human.
+### Licence of the affectUI files
+
+Terms read on 2026-12-24: <https://www.affectui.com/license> and section 5 of
+<https://www.affectui.com/terms>.
+
+- **Pro files** (`app-shell.tsx`, `command-menu-clean.tsx`,
+  `setup-guide-clean.tsx`) stay under the affectUI Pro licence, not under any
+  licence of this repository. The terms allow Pro files in a public repository
+  as part of a product, with this notice at the top of each Pro file:
+  "affectUI Pro – licensed under https://www.affectui.com/license, not under
+  this project's open-source license. Don't copy it out of this project."
+  Whoever forks this repository may run it, but needs a licence of their own
+  to use these files anywhere else.
+- `src/relentless/board.tsx` is our own file, but it takes about 30 lines from
+  the Pro screens `kanban` and `agent-inbox-board` (the card motion, the
+  loading cards), so it carries the same notice. `issue-panel.tsx`,
+  `marks.tsx` and `styles.ts` follow the look of `kanban` and share no code
+  with it beyond a few one-line idioms: no notice.
+- **Free files** (the other twelve) are MIT. Their licence text is in
+  `THIRD-PARTY-NOTICES.md` and has to stay with the code.
+- Not allowed with Pro files: publishing them on their own (files, package,
+  registry, download), or as part of a UI kit, template or component library.
+  Do not copy them out of this project.
+
+Open points, for a human:
+
+1. Commits `8605e05` and `180b2b9` of this branch hold the Pro files without
+   the notice, and the repository is public. The notice is there from the next
+   commit on. Whether the older commits have to be removed is not decided.
+2. The licence is per seat (one person who works with the Pro source, or a
+   team plan). Which plan covers this project is the licence holder's to
+   confirm.
 
 ## Known gaps
 

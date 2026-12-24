@@ -1,3 +1,4 @@
+// affectUI Pro – licensed under https://www.affectui.com/license, not under this project's open-source license. Don't copy it out of this project.
 /*
  * The board: one column per state label, cards that move on their own when a label changes on GitHub.
  * Adapted from the affectUI `kanban` screen (bar, columns, cards) and `agent-inbox-board` (a changed card shows its
