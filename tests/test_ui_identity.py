@@ -187,17 +187,103 @@ class RecheckTests(unittest.TestCase):
         response.stream.close()
         self.assertEqual(self.app.sessions.count(), 0)
 
-    def test_one_check_at_a_time_per_session(self):
+    def _held_check(self):
+        """Make the next access check block until released. Returns (started, release)."""
+        started, release = threading.Event(), threading.Event()
+        real = self.app.github.repo_access
+
+        def slow(token):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return real(token)
+        self.app.github.repo_access = slow
+        return started, release
+
+    def _run(self, results, key):
+        results[key] = self.app.handle('GET', '/api/board', self.cookies)
+
+    def test_requests_wait_for_the_running_check_and_read_nothing_when_access_is_gone(self):
+        """24/12 review: while a due check runs, another request of the session must not read."""
+        self.http.repo_revoked.add(user_token('alice'))
+        self.clock.now += appmod.ACCESS_RECHECK_SECONDS
+        started, release = self._held_check()
+        reads_before = len(self.store.calls)
+        results = {}
+        first = threading.Thread(target=self._run, args=(results, 'first'))
+        first.start()
+        self.assertTrue(started.wait(5))
+        second = threading.Thread(target=self._run, args=(results, 'second'))
+        second.start()
+        second.join(0.3)
+        self.assertTrue(second.is_alive(), 'the second request must wait for the check')
+        self.assertEqual(len(self.store.calls), reads_before)
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(results['first'].status, 401)
+        self.assertEqual(results['second'].status, 401)
+        self.assertEqual(results['second'].json()['error'], 'unauthorized')
+        self.assertEqual(len(self.store.calls), reads_before)
+        self.assertEqual(self.checks(), 1)
+
+    def test_waiting_requests_share_one_confirmation(self):
+        self.clock.now += appmod.ACCESS_RECHECK_SECONDS
+        started, release = self._held_check()
+        results = {}
+        threads = [threading.Thread(target=self._run, args=(results, i)) for i in range(4)]
+        threads[0].start()
+        self.assertTrue(started.wait(5))
+        for t in threads[1:]:
+            t.start()
+        release.set()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(sorted(r.status for r in results.values()), [200] * 4)
+        self.assertEqual(self.checks(), 1)
+
+    def test_a_request_that_cannot_get_the_result_in_time_gets_503(self):
         self.clock.now += appmod.ACCESS_RECHECK_SECONDS
         raw = self.cookies['Cookie'].split('=', 1)[1]
         session = self.app.sessions.get(raw)
+        reads_before = len(self.store.calls)
+        saved = appmod.ACCESS_WAIT_SECONDS
+        appmod.ACCESS_WAIT_SECONDS = 0.05
         self.assertTrue(session.check_lock.acquire(blocking=False))
         try:
-            # Another request is checking: this one does not wait and does not call GitHub.
-            self.assertEqual(self.app.handle('GET', '/api/me', self.cookies).status, 200)
-            self.assertEqual(self.checks(), 0)
+            response = self.app.handle('GET', '/api/board', self.cookies)
         finally:
             session.check_lock.release()
+            appmod.ACCESS_WAIT_SECONDS = saved
+        self.assertEqual(response.status, 503)
+        self.assertEqual(response.json()['error'], 'github_unavailable')
+        self.assertEqual(len(self.store.calls), reads_before)
+        self.assertEqual(self.app.sessions.count(), 1)
+        # Not due yet: a held lock does not matter.
+        self.assertEqual(self.checks(), 0)
+
+    def test_grace_only_after_a_confirmed_failure_and_retries_are_spaced(self):
+        self.http.repo_down = True
+        self.clock.now += appmod.ACCESS_RECHECK_SECONDS
+        self.assertEqual(self.app.handle('GET', '/api/board', self.cookies).status, 200)
+        self.assertEqual(self.checks(), 1)
+        self.clock.now += appmod.ACCESS_RETRY_SECONDS - 1
+        for _ in range(3):
+            self.assertEqual(self.app.handle('GET', '/api/board', self.cookies).status, 200)
+        self.assertEqual(self.checks(), 1)
+        # GitHub answers again and says the token is revoked: the next attempt ends the session.
+        self.http.repo_down = False
+        self.http.repo_revoked.add(user_token('alice'))
+        self.clock.now += 1
+        self.assertEqual(self.app.handle('GET', '/api/board', self.cookies).status, 401)
+        self.assertEqual(self.checks(), 2)
+
+    def test_a_check_that_ends_the_session_answers_401_to_whoever_waited(self):
+        self.clock.now += appmod.ACCESS_RECHECK_SECONDS
+        raw = self.cookies['Cookie'].split('=', 1)[1]
+        session = self.app.sessions.get(raw)
+        self.app.sessions.drop(raw)
+        self.assertEqual(self.app._access(raw, session).status, 401)
+        self.assertEqual(self.checks(), 0)
 
 
 class ExpiryTests(unittest.TestCase):

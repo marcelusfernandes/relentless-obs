@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Read s3://$OBS_RELEASE_BUCKET/$OBS_RELEASE_PREFIX/current, verify the bundle,
-# swap /opt/obs/current, and restart only the hook, the worker and the board ui.
+# swap /opt/obs/current, and restart only the hook, the worker and the board ui
+# (the ui only when its database role passes the check; otherwise it stays stopped).
 # The one-time bootstrap (no /opt/obs/.bootstrapped) dumps Postgres first, then
 # starts the stack. It never runs `docker compose down` and never deletes volumes.
 set -eEuo pipefail
@@ -195,21 +196,24 @@ row_counts() {
 }
 
 # The board ui signs in to Postgres as obs_ui (SELECT on the board tables only),
-# not as the stack role. Creates or updates that role and sets its password from
-# $ROOT/ui-db.password (written by render-env.sh). Only the SCRAM verifier goes to
-# psql. A failure is logged and does not stop the deploy: the ui then answers 503
-# on api/* until the next deploy fixes the role.
+# not as the stack role. ui_db_role.py's SQL turns obs_ui's LOGIN off, then in one
+# transaction restricts the role, checks its effective privileges (PUBLIC's and
+# inherited ones included) and gives LOGIN back with the password from
+# $ROOT/ui-db.password (written by render-env.sh; only the SCRAM verifier reaches
+# psql). Returns non-zero when Postgres is not running, a file is missing, or the
+# check refuses the role; the caller then keeps the ui stopped and the rest of the
+# stack runs. Only the "obs_ui refused: ..." line is logged, never the SQL.
 ui_db_role() {
   local script="$ROOT/current/ingest/infra/ui_db_role.py"
   local pwfile="${OBS_UI_DB_PASSWORD_FILE:-$ROOT/ui-db.password}"
-  local i
+  local i err reason
   if ! postgres_running; then
-    log "ui database role: postgres not running; skipped"
-    return 0
+    log "ui database role: postgres not running"
+    return 1
   fi
   if [ ! -f "$script" ] || [ ! -s "$pwfile" ]; then
-    log "ui database role: script or password file missing; skipped"
-    return 0
+    log "ui database role: script or password file missing"
+    return 1
   fi
   for i in $(seq 1 30); do
     if docker exec obs-postgres-1 sh -c 'pg_isready -q -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; then
@@ -217,12 +221,21 @@ ui_db_role() {
     fi
     sleep 2
   done
-  if python3 -I "$script" --password-file "$pwfile" \
-      | docker exec -i obs-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q' >/dev/null 2>&1; then
+  if err=$( { python3 -I "$script" --password-file "$pwfile" \
+      | docker exec -i obs-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q' >/dev/null; } 2>&1 ); then
     log "ui database role ok"
-  else
-    log "ui database role failed; the ui cannot read the database until it is applied"
+    return 0
   fi
+  reason=$(printf '%s\n' "$err" | grep -o 'obs_ui refused: .*' | head -n 1 | cut -c1-400 || true)
+  log "ui database role failed: ${reason:-psql error (details not logged)}"
+  return 1
+}
+
+# Called after the role step failed: the ui stays stopped (no `rm`, nothing deleted)
+# and the board answers with a proxy error until a deploy passes the check.
+keep_ui_stopped() {
+  compose stop ui
+  log "the ui is not started until the database role check passes; the rest of the stack runs"
 }
 
 sync_units() {
@@ -256,8 +269,12 @@ apply_bootstrap() {
   compose build hook
   # First apply may recreate the postgres container to drop the published port.
   # The named volume pgdata is not removed. There is no `down` and no `-v`.
-  compose up -d
-  ui_db_role
+  compose up -d postgres metabase caddy hook worker
+  if ui_db_role; then
+    compose up -d --no-deps ui
+  else
+    keep_ui_stopped
+  fi
   row_counts after-bootstrap
   touch "$ROOT/.bootstrapped"
   log "bootstrap complete; later deploys restart only hook, worker and ui"
@@ -270,8 +287,12 @@ apply_release() {
   bash "$ROOT/bin/render-env.sh"
   write_compose_dotenv
   compose build hook
-  ui_db_role
-  compose up -d --no-deps --force-recreate hook worker ui
+  if ui_db_role; then
+    compose up -d --no-deps --force-recreate hook worker ui
+  else
+    compose up -d --no-deps --force-recreate hook worker
+    keep_ui_stopped
+  fi
   row_counts after-apply
   if [ "$caddy_status" = "changed" ]; then
     log "caddy config changed; reloading"

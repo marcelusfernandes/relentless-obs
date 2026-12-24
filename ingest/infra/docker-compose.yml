@@ -90,8 +90,10 @@ services:
     # prebuilt ui/web/dist inside the release tree. Users' GitHub tokens stay in
     # this process's memory only, so the container needs no writable volume.
     # secrets.ui.env signs it in to Postgres as obs_ui (SELECT on the board tables
-    # only, read-only transactions, no access to the metabase database), never as
-    # the stack role above that postgres and metabase use. See ui_db_role.py.
+    # only, read-only transactions, no other database), never as the stack role
+    # above that postgres and metabase use. deploy-pull.sh starts it only after
+    # that role passes its privilege check, and keeps it stopped otherwise. See
+    # ui_db_role.py.
     image: obs-runtime:local
     restart: unless-stopped
     env_file:

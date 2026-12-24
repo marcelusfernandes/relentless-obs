@@ -16,9 +16,11 @@ request body, so an anonymous or cross-site POST is refused unread.
 Who may sign in: GitHub's numeric account id must be in UI_DECIDER_IDS (a login can
 be renamed and then taken by someone else; the id cannot). The login is only shown.
 The user's own token must also read the target repo (`GET /repos/{repo}`), at
-sign-in and again every UI_ACCESS_RECHECK_SECONDS on api/* and on open event
-streams. A revoked token (401) or lost access ends the session at once; GitHub
-being down is tolerated for ACCESS_GRACE_SECONDS after the last confirmation.
+sign-in and again when the last confirmation is UI_ACCESS_RECHECK_SECONDS old, on
+api/* and on open event streams; nothing is read for a session until GitHub answers
+that check. A revoked token (401) or lost access ends the session at once; a
+confirmed failure to reach GitHub is tolerated for ACCESS_GRACE_SECONDS after the
+last confirmation.
 """
 import json
 import mimetypes
@@ -43,6 +45,11 @@ MAX_ISSUE_NUMBER = 2 ** 31 - 1
 ACCESS_RECHECK_SECONDS = 60
 ACCESS_GRACE_SECONDS = 300
 ACCESS_RETRY_SECONDS = 10
+# A request whose session is due for a check waits this long for the shared result.
+# Longer than one GitHub call (ui/github.py TIMEOUT); then 503 github_unavailable.
+ACCESS_WAIT_SECONDS = 20
+ACCESS_ENDED = 'GitHub no longer confirms your access. Sign in again.'
+_CHECK = object()
 DECIDER_ID = re.compile(r'^[1-9][0-9]{0,19}$')
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -98,6 +105,10 @@ def error(status, code, message=None, headers=None):
     if message:
         payload['message'] = message
     return json_response(status, payload, headers)
+
+
+def _unconfirmed():
+    return error(503, 'github_unavailable', 'GitHub did not confirm your access. Try again in a minute.')
 
 
 def html_page(status, title, text, headers=None):
@@ -420,39 +431,60 @@ class App:
     def _access(self, raw, session):
         """None while GitHub confirms the session's access, else the answer to send.
 
-        Asks GitHub at most every `access_recheck_seconds` per session, one request at
-        a time. 'revoked' or 'denied' ends the session (401). When GitHub cannot
-        answer, the session keeps working until `access_grace_seconds` after the last
-        confirmation, then gets 503 until GitHub answers again.
+        Access confirmed less than `access_recheck_seconds` ago: served. Older: the
+        request does not read anything until GitHub answers again. One check runs per
+        session; other requests of that session wait for its shared result, up to
+        ACCESS_WAIT_SECONDS, then get 503. 'revoked' or 'denied' ends the session
+        (401). Only a confirmed failure to reach GitHub is tolerated, until
+        `access_grace_seconds` after the last confirmation, with a new attempt at
+        most every ACCESS_RETRY_SECONDS; after that, 503 until GitHub answers.
         """
-        cfg = self.config
         now = self.sessions.clock()
-        in_grace = now - session.last_ok <= cfg.access_grace_seconds
-        if now - session.checked_at < cfg.access_recheck_seconds and in_grace:
+        if now - session.last_ok < self.config.access_recheck_seconds:
             return None
-        busy = error(503, 'github_unavailable', 'GitHub did not confirm your access. Try again in a minute.')
-        if not in_grace and now - session.checked_at < ACCESS_RETRY_SECONDS:
-            return busy
-        if not session.check_lock.acquire(blocking=False):
-            return None if in_grace else busy
+        decided = self._while_github_down(session, now)
+        if decided is not _CHECK:
+            return decided
+        if not session.check_lock.acquire(timeout=ACCESS_WAIT_SECONDS):
+            print('ui: access check still running; request not served', flush=True)
+            return _unconfirmed()
         try:
+            if self.sessions.get(raw) is not session:
+                return error(401, 'unauthorized', ACCESS_ENDED)
+            now = self.sessions.clock()
+            if now - session.last_ok < self.config.access_recheck_seconds:
+                return None  # the check this request waited for confirmed access
+            decided = self._while_github_down(session, now)
+            if decided is not _CHECK:
+                return decided
             try:
                 verdict = self.github.repo_access(session.token)
             except GitHubError:
                 session.checked_at = now
+                session.github_down = True
                 print('ui: access check could not reach GitHub', flush=True)
-                return None if in_grace else busy
+                return self._within_grace(session, now)
             session.checked_at = now
+            session.github_down = False
             if verdict != 'ok':
                 self.sessions.drop(raw)
                 if verdict == 'denied':
                     self.github.revoke(session.token)
                 print('ui: session ended; GitHub no longer confirms access (%s)' % verdict, flush=True)
-                return error(401, 'unauthorized', 'GitHub no longer confirms your access. Sign in again.')
+                return error(401, 'unauthorized', ACCESS_ENDED)
             session.last_ok = now
             return None
         finally:
             session.check_lock.release()
+
+    def _while_github_down(self, session, now):
+        """After a confirmed failure to reach GitHub, attempts are spaced ACCESS_RETRY_SECONDS apart."""
+        if session.github_down and now - session.checked_at < ACCESS_RETRY_SECONDS:
+            return self._within_grace(session, now)
+        return _CHECK
+
+    def _within_grace(self, session, now):
+        return None if now - session.last_ok <= self.config.access_grace_seconds else _unconfirmed()
 
     def _api(self, method, route, headers, body):
         raw, session = self._session(headers)

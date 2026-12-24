@@ -49,11 +49,12 @@ def session_life(expires_in, max_seconds=SESSION_MAX_SECONDS):
 class Session:
     """`user_id` (GitHub's numeric account id) is what authorizes; `login` is shown only.
 
-    `checked_at` is when GitHub last answered the access check, `last_ok` when it
-    last confirmed access. `check_lock` keeps one access check per session at a time.
+    `checked_at` is when the last access check ran, `last_ok` when GitHub last
+    confirmed access, `github_down` whether that last check could not reach GitHub.
+    `check_lock` keeps one access check per session at a time.
     """
     __slots__ = ('user_id', 'login', 'name', 'avatar_url', 'token', 'csrf', 'expires_at', 'checked_at', 'last_ok',
-                 'check_lock')
+                 'github_down', 'check_lock')
 
     def __init__(self, user_id, login, name, avatar_url, token, csrf, expires_at, checked_at):
         self.user_id = user_id
@@ -65,6 +66,7 @@ class Session:
         self.expires_at = expires_at
         self.checked_at = checked_at
         self.last_ok = checked_at
+        self.github_down = False
         self.check_lock = threading.Lock()
 
     def __repr__(self):

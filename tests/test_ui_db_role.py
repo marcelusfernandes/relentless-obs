@@ -3,7 +3,10 @@
 Proves: obs_ui signs in with the SCRAM verifier from ingest/infra/ui_db_role.py,
 reads the five board tables, cannot write anything or read other tables even
 after turning read-only off, cannot connect to the Metabase database, and still
-gets LISTEN/NOTIFY. The server runs on a Unix socket in a temp dir and is
+gets LISTEN/NOTIFY. An obs_ui that already exists with too many privileges is
+fixed in the same transaction that lets it sign in; privileges it would get
+through PUBLIC refuse the deploy, keep it NOLOGIN and end its open sessions;
+a migration that finds one turns its sign-in off. The server runs on a Unix socket in a temp dir and is
 removed afterwards. Needs Postgres server binaries: PG_BIN, or
 /usr/lib/postgresql/*/bin. Without them the Postgres part is skipped, unless
 OBS_REQUIRE_PG_TEST=1 (CI), where it fails instead.
@@ -64,6 +67,13 @@ class ScramTests(unittest.TestCase):
             self.assertNotIn(UI_PASSWORD, out.stdout + out.stderr)
             self.assertIn('pg_advisory_xact_lock', out.stdout)  # the host script waits for the lock
             self.assertRegex(out.stdout, r"ALTER ROLE obs_ui WITH LOGIN PASSWORD 'SCRAM-SHA-256\$4096:")
+            # Login off (own transaction) -> BEGIN -> restrict and check -> LOGIN -> COMMIT.
+            order = [out.stdout.index(m) for m in ('ALTER ROLE obs_ui NOLOGIN', 'pg_terminate_backend', '\nBEGIN;',
+                                                  'REVOKE ALL ON', "RAISE EXCEPTION 'obs_ui refused: %'",
+                                                  'WITH LOGIN PASSWORD', '\nCOMMIT;')]
+            self.assertEqual(order, sorted(order))
+            self.assertEqual(out.stdout.count('\nBEGIN;'), 1)
+            self.assertTrue(out.stdout.rstrip().endswith('COMMIT;'))
             for bad in ('short', "quote'injection-0123456789abcdefghij", ''):
                 with open(good, 'w') as fh:
                     fh.write(bad)
@@ -111,6 +121,9 @@ class PgRoleTests(unittest.TestCase):
                 apply_extra_schema(cur)
             with cls.stack, cls.stack.cursor() as cur:
                 apply_extra_schema(cur)  # twice, as every service start does
+            # Pre-deploy step on the host: audit, then take CONNECT/TEMPORARY away from PUBLIC.
+            cls.psql(cls.script_sql('--audit'))
+            cls.psql(cls.script_sql('--restrict-public'))
             cls.apply_role_script()
             with cls.stack, cls.stack.cursor() as cur:
                 cur.execute("INSERT INTO issues (repo, issue_number, title, state, labels, labels_json, created_at) VALUES "
@@ -147,19 +160,92 @@ class PgRoleTests(unittest.TestCase):
                                 connect_timeout=5, **kwargs)
 
     @classmethod
-    def apply_role_script(cls):
+    def script_sql(cls, *args):
+        return subprocess.run([sys.executable, '-I', str(ROLE_SCRIPT)] + list(args),
+                              capture_output=True, text=True, check=True).stdout
+
+    @classmethod
+    def psql(cls, sql, check=True, dbname='obs'):
+        env = dict(os.environ, PGPASSWORD=STACK_PASSWORD)
+        return subprocess.run([os.path.join(cls.pg_bin, 'psql'), '-h', cls.sock, '-p', str(cls.port), '-U', STACK_USER,
+                               '-d', dbname, '-v', 'ON_ERROR_STOP=1', '-q'],
+                              input=sql, env=env, capture_output=True, text=True, check=check)
+
+    @classmethod
+    def apply_role_script(cls, check=True):
         """Exactly what deploy-pull.sh does: the script's output piped into psql as the stack role."""
         pw = os.path.join(cls.tmp, 'ui-db.password')
         with open(pw, 'w') as fh:
             fh.write(UI_PASSWORD)
-        sql = subprocess.run([sys.executable, '-I', str(ROLE_SCRIPT), '--password-file', pw],
-                             capture_output=True, text=True, check=True).stdout
-        env = dict(os.environ, PGPASSWORD=STACK_PASSWORD)
-        cls._run('psql', '-h', cls.sock, '-p', str(cls.port), '-U', STACK_USER, '-d', 'obs', '-v', 'ON_ERROR_STOP=1',
-                 '-q', input=sql, env=env)
+        return cls.psql(cls.script_sql('--password-file', pw), check=check)
 
     def ui(self, dbname='obs', **kwargs):
         return self.connect(dbname, user='obs_ui', password=UI_PASSWORD, **kwargs)
+
+    def stack_sql(self, *statements):
+        conn = self.connect('obs')
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                for stmt in statements:
+                    cur.execute(stmt)
+        finally:
+            conn.close()
+
+    def query(self, sql, *args):
+        with self.stack.cursor() as cur:
+            cur.execute(sql, args)
+            row = cur.fetchone()
+        self.stack.rollback()
+        return row
+
+    def can_login(self):
+        return self.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'obs_ui'")[0]
+
+    def assertEnded(self, conn):
+        with self.assertRaises((psycopg2.OperationalError, psycopg2.InterfaceError)):
+            with conn.cursor() as cur:
+                cur.execute('SELECT 1')
+        conn.close()
+
+    def assertCannotSignIn(self):
+        with self.assertRaises(psycopg2.OperationalError) as caught:
+            self.ui()
+        self.assertIn('not permitted to log in', str(caught.exception))
+
+    def assertHealthy(self):
+        """The role as the deploy leaves it: signs in, five tables, nothing else."""
+        self.assertTrue(self.can_login())
+        self.assertEqual(self.query(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolinherit, rolconnlimit, "
+            "(SELECT count(*) FROM pg_auth_members WHERE member = r.oid), "
+            "(SELECT count(*) FROM pg_db_role_setting WHERE setrole = r.oid AND setdatabase <> 0) "
+            "FROM pg_roles r WHERE rolname = 'obs_ui'"), (False, False, False, False, False, False, 30, 0, 0))
+        conn = self.ui()
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT count(*) FROM issues')
+            conn.rollback()
+            for stmt in ("SET TRANSACTION READ WRITE; INSERT INTO issues (repo, issue_number) VALUES ('OWNER/REPO', 98)",
+                         "SET TRANSACTION READ WRITE; UPDATE issues SET title = 'x'",
+                         'SELECT 1 FROM runs', 'SET TRANSACTION READ WRITE; CREATE TEMP TABLE ui_tmp (x int)',
+                         'SET TRANSACTION READ WRITE; CREATE TABLE public.ui_owned (x int)'):
+                with self.subTest(stmt=stmt):
+                    with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                        with conn.cursor() as cur:
+                            cur.execute(stmt)
+                    conn.rollback()
+        finally:
+            conn.close()
+        with self.assertRaises(psycopg2.OperationalError):
+            self.ui('metabase')
+
+    def refused(self):
+        result = self.apply_role_script(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(UI_PASSWORD, result.stdout + result.stderr)
+        self.assertNotIn('SCRAM-SHA-256$', result.stdout + result.stderr)
+        return result.stderr
 
     # ---- sign-in
     def test_ui_role_signs_in_with_scram_and_wrong_password_fails(self):
@@ -336,6 +422,136 @@ class PgRoleTests(unittest.TestCase):
             with holder.cursor() as cur:
                 cur.execute("SELECT pg_advisory_unlock(hashtext('obs_ui_role'))")
             holder.close()
+
+    # ---- an obs_ui that already exists with too many privileges
+    def test_existing_role_with_too_many_privileges_is_fixed_in_the_deploy_transaction(self):
+        self.stack_sql(
+            'CREATE ROLE obs_writers NOLOGIN',
+            'GRANT INSERT, UPDATE, DELETE ON issues TO obs_writers',
+            'GRANT SELECT ON runs TO obs_writers',
+            'GRANT obs_writers TO obs_ui WITH INHERIT TRUE',
+            'ALTER ROLE obs_ui CREATEDB INHERIT CONNECTION LIMIT -1',
+            "ALTER ROLE obs_ui SET statement_timeout = '0'",
+            'ALTER ROLE obs_ui IN DATABASE obs SET default_transaction_read_only = off',
+            'GRANT SELECT, INSERT ON runs TO obs_ui',
+            'GRANT UPDATE (title) ON issues TO obs_ui',
+            'GRANT CREATE ON SCHEMA public TO obs_ui',
+            'GRANT CREATE, TEMPORARY ON DATABASE obs TO obs_ui',
+            'GRANT CONNECT ON DATABASE metabase TO obs_ui',
+            'CREATE SCHEMA obs_extra',
+            'GRANT USAGE, CREATE ON SCHEMA obs_extra TO obs_ui',
+            'CREATE TABLE obs_extra.t (x int)',
+            'GRANT ALL ON obs_extra.t TO obs_ui',
+            'CREATE SEQUENCE obs_extra.s',
+            'GRANT USAGE, UPDATE ON SEQUENCE obs_extra.s TO obs_ui',
+        )
+        try:
+            before = self.ui()  # it can sign in with all of that right now
+            with before.cursor() as cur:
+                cur.execute('SET TRANSACTION READ WRITE')
+                cur.execute("INSERT INTO issues (repo, issue_number) VALUES ('OWNER/REPO', 97)")
+            before.rollback()
+            self.apply_role_script()  # the deploy fixes it all, then gives LOGIN back
+            self.assertEnded(before)
+            self.assertHealthy()
+            self.assertEqual(self.query(
+                "SELECT has_table_privilege('obs_ui', 'obs_extra.t', 'SELECT'), "
+                "has_schema_privilege('obs_ui', 'obs_extra', 'USAGE'), has_schema_privilege('obs_ui', 'public', 'CREATE'), "
+                "has_sequence_privilege('obs_ui', 'obs_extra.s', 'USAGE'), "
+                "has_column_privilege('obs_ui', 'issues', 'title', 'UPDATE'), pg_has_role('obs_ui', 'obs_writers', 'MEMBER')"),
+                (False, False, False, False, False, False))
+            conn = self.ui()
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with conn.cursor() as cur:
+                    cur.execute('SET ROLE obs_writers')
+            conn.close()
+        finally:
+            self.stack_sql('DROP SCHEMA obs_extra CASCADE', 'REVOKE ALL ON issues, runs FROM obs_writers',
+                           'DROP ROLE obs_writers')
+            self.apply_role_script()
+
+    # ---- what PUBLIC grants cannot be revoked from one role: the ui stays out
+    def test_privileges_through_public_refuse_the_deploy_and_keep_the_ui_out(self):
+        cases = [
+            ('GRANT INSERT ON issues TO PUBLIC', 'REVOKE INSERT ON issues FROM PUBLIC', 'write on public.issues'),
+            ('GRANT UPDATE (title) ON prs TO PUBLIC', 'REVOKE UPDATE (title) ON prs FROM PUBLIC', 'write on public.prs'),
+            ('GRANT SELECT ON runs TO PUBLIC', 'REVOKE SELECT ON runs FROM PUBLIC', 'read on public.runs'),
+            ('GRANT CREATE ON SCHEMA public TO PUBLIC', 'REVOKE CREATE ON SCHEMA public FROM PUBLIC', 'CREATE on schema public'),
+            ('GRANT TEMPORARY ON DATABASE obs TO PUBLIC', 'REVOKE TEMPORARY ON DATABASE obs FROM PUBLIC',
+             'TEMPORARY on this database'),
+            ('GRANT CONNECT ON DATABASE metabase TO PUBLIC', 'REVOKE CONNECT ON DATABASE metabase FROM PUBLIC',
+             'CONNECT on database metabase'),
+            ("CREATE FUNCTION public.obs_sd() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+             'DROP FUNCTION public.obs_sd()', 'security definer function obs_sd()'),
+            ('CREATE ROLE obs_grp NOLOGIN; GRANT obs_grp TO obs_ui WITH ADMIN OPTION GRANTED BY stack_admin',
+             'DROP ROLE IF EXISTS obs_grp', None),
+        ]
+        for grant, undo, problem in cases:
+            with self.subTest(grant=grant):
+                open_session = self.ui()
+                self.stack_sql(grant)
+                try:
+                    if problem is None:  # a membership is revoked, not refused
+                        self.apply_role_script()
+                        self.assertEqual(self.query(
+                            "SELECT count(*) FROM pg_auth_members WHERE member = 'obs_ui'::regrole")[0], 0)
+                        open_session.close()
+                        continue
+                    stderr = self.refused()
+                    self.assertIn('obs_ui refused: ', stderr)
+                    self.assertIn(problem, stderr)
+                    self.assertFalse(self.can_login())
+                    self.assertEnded(open_session)
+                    self.assertCannotSignIn()
+                finally:
+                    self.stack_sql(undo)
+                self.apply_role_script()
+                self.assertHealthy()
+
+    def test_default_public_privileges_refuse_the_ui_until_the_pre_deploy_step(self):
+        # What a fresh cluster grants PUBLIC; setUpClass ran --restrict-public before the deploy.
+        default = ['GRANT CONNECT, TEMPORARY ON DATABASE %s TO PUBLIC' % d for d in ('metabase', 'postgres', 'template1')]
+        self.stack_sql(*(default + ['GRANT TEMPORARY ON DATABASE obs TO PUBLIC']))
+        try:
+            stderr = self.refused()
+            for problem in ('TEMPORARY on this database', 'CONNECT on database metabase',
+                            'CONNECT on database postgres', 'CONNECT on database template1'):
+                self.assertIn(problem, stderr)
+            self.assertFalse(self.can_login())
+            self.assertCannotSignIn()
+            audit = self.psql(self.script_sql('--audit')).stdout
+            self.assertIn('Login roles that are not superusers', audit)
+            self.assertIn('Open sessions per role and database', audit)
+        finally:
+            self.psql(self.script_sql('--restrict-public'))
+        self.assertEqual(self.query(
+            "SELECT bool_or(has_database_privilege('obs_ui', oid, 'CONNECT')) FILTER (WHERE datname <> 'obs'), "
+            "bool_or(has_database_privilege('obs_ui', oid, 'TEMPORARY')) FROM pg_database WHERE datallowconn"),
+            (False, False))
+        self.apply_role_script()
+        self.assertHealthy()
+
+    def test_a_migration_that_finds_a_problem_turns_sign_in_off(self):
+        open_session = self.ui()
+        self.stack_sql('GRANT SELECT ON runs TO PUBLIC')
+        try:
+            self.stack.notices.clear()
+            with self.stack, self.stack.cursor() as cur:
+                apply_extra_schema(cur)  # every service start; it must not fail
+            self.assertTrue(any('obs_ui cannot sign in until fixed: read on public.runs' in n for n in self.stack.notices))
+            self.assertFalse(self.can_login())
+            self.assertEnded(open_session)
+            self.assertCannotSignIn()
+            with self.stack, self.stack.cursor() as cur:
+                apply_extra_schema(cur)  # stays off, still does not fail
+            self.assertFalse(self.can_login())
+        finally:
+            self.stack_sql('REVOKE SELECT ON runs FROM PUBLIC')
+        with self.stack, self.stack.cursor() as cur:
+            apply_extra_schema(cur)
+        self.assertFalse(self.can_login())  # only the deploy gives LOGIN back
+        self.apply_role_script()
+        self.assertHealthy()
 
     def test_a_role_without_rights_skips_the_block(self):
         conn = self.ui()

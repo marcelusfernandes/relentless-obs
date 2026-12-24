@@ -109,6 +109,9 @@ class DeployTests(unittest.TestCase):
             #!/bin/bash
             printf '%s\\n' "$*" >> "$DOCKER_LOG"
             if [ "${1:-}" = "ps" ]; then
+              if [ -n "${DOCKER_PS_AFTER_UP:-}" ] && ! grep -q ' up -d' "$DOCKER_LOG"; then
+                exit 0  # a fresh host: postgres runs once compose has started it
+              fi
               if [ -n "${DOCKER_PS_ID:-}" ]; then
                 printf '%s\n' "$DOCKER_PS_ID"
               fi
@@ -116,7 +119,16 @@ class DeployTests(unittest.TestCase):
             fi
             if [ "${1:-}" = "exec" ]; then
               if [ "${2:-}" = "-i" ]; then
-                { printf -- '--- %s\n' "$*"; cat; } >> "$DOCKER_STDIN_LOG"
+                input=$(cat)
+                printf -- '--- %s\n%s\n' "$*" "$input" >> "$DOCKER_STDIN_LOG"
+                if [ -n "${DOCKER_ROLE_REFUSE:-}" ] && [[ "$input" == *"WITH LOGIN PASSWORD"* ]]; then
+                  # What psql prints on a refusal; a syntax error would echo the statement too.
+                  verifier=$(printf '%s\n' "$input" | grep -o "SCRAM-SHA-256[^']*")
+                  printf '%s\n' "psql:<stdin>:130: ERROR:  obs_ui refused: $DOCKER_ROLE_REFUSE" \
+                    "CONTEXT:  PL/pgSQL function inline_code_block line 120 at RAISE" \
+                    "LINE 1: ALTER ROLE obs_ui WITH LOGIN PASSWORD '$verifier';" >&2
+                  exit 3
+                fi
               fi
               printf '%s\n' "issues 4" "prs 1" "runs 2" "scores 3" "traces 5"
               exit 0
@@ -199,7 +211,11 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(os.readlink(root / 'current'), 'releases/' + SHA_A)
         docker = self.docker_log.read_text()
-        self.assertIn('up -d --no-deps --force-recreate hook worker ui', docker)
+        # Postgres is not running in this fake, so the role cannot be checked: the ui
+        # stays stopped and the rest restarts.
+        self.assertIn('up -d --no-deps --force-recreate hook worker\n', docker)
+        self.assertNotIn('hook worker ui', docker)
+        self.assertIn(' stop ui\n', docker)
         self.assertNotIn(' down', ' ' + docker)
         self.assertNotIn('--volumes', docker)
         hook_env = (root / 'secrets.hook.env').read_text()
@@ -231,7 +247,8 @@ class DeployTests(unittest.TestCase):
         self.assertIn('PG_USER=pguser', hook_env)
         self.assertIn('PG_PASSWORD=pg-password-placeholder', worker_env)
         self.assertNotIn(ui_password, first.stdout + first.stderr + hook_env + worker_env)
-        self.assertIn('ui database role: postgres not running; skipped', first.stderr)
+        self.assertIn('ui database role: postgres not running', first.stderr)
+        self.assertIn('the ui is not started until the database role check passes', first.stderr)
         self.assertIn('UI_PUBLIC_ORIGIN=https://board.placeholder.example', ui_env)
         self.assertNotIn('GITHUB_OAUTH_CLIENT_SECRET', ui_env)
         self.assertNotIn('GITHUB_WEBHOOK_SECRET', ui_env)
@@ -304,6 +321,10 @@ class DeployTests(unittest.TestCase):
         password = (root / 'ui-db.password').read_text().strip()
         sent = self.docker_stdin.read_text()
         self.assertIn('CREATE ROLE obs_ui NOLOGIN', sent)
+        # LOGIN off first (committed), then one transaction: restrict, check, LOGIN.
+        order = [sent.index(m) for m in ('ALTER ROLE obs_ui NOLOGIN', 'pg_terminate_backend', '\nBEGIN;',
+                                         "RAISE EXCEPTION 'obs_ui refused: %'", 'WITH LOGIN PASSWORD', '\nCOMMIT;')]
+        self.assertEqual(order, sorted(order))
         self.assertRegex(sent, r"ALTER ROLE obs_ui WITH LOGIN PASSWORD 'SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+';")
         self.assertNotIn(password, sent)
         self.assertNotIn(password, result.stdout + result.stderr + self.docker_log.read_text())
@@ -311,6 +332,35 @@ class DeployTests(unittest.TestCase):
         role_at = max(i for i, line in enumerate(docker) if 'exec -i obs-postgres-1' in line and 'ON_ERROR_STOP=1 -q' in line)
         up_at = max(i for i, line in enumerate(docker) if 'up -d --no-deps --force-recreate hook worker ui' in line)
         self.assertLess(role_at, up_at)
+        self.assertFalse(any(line.endswith('stop ui') for line in docker))
+
+    def test_a_refused_ui_role_keeps_the_ui_stopped_and_the_rest_running(self):
+        root = self.tmp / 'root-refused'
+        self._config(root)
+        (root / '.bootstrapped').write_text('ok\n')
+        self._point(SHA_A)
+        env = self._env(root)
+        env['DOCKER_PS_ID'] = 'container'
+        env['DOCKER_ROLE_REFUSE'] = 'CONNECT on database metabase, TEMPORARY on this database'
+        result = subprocess.run(['bash', str(INFRA / 'deploy-pull.sh')], env=env, text=True, capture_output=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)  # the deploy itself goes on
+        self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_A)
+        self.assertIn('ui database role failed: obs_ui refused: CONNECT on database metabase, TEMPORARY on this database',
+                      result.stderr)
+        self.assertIn('the ui is not started until the database role check passes', result.stderr)
+        docker = self.docker_log.read_text().splitlines()
+        role_at = max(i for i, line in enumerate(docker) if 'exec -i obs-postgres-1' in line and 'ON_ERROR_STOP=1 -q' in line)
+        up_at = max(i for i, line in enumerate(docker) if line.endswith('up -d --no-deps --force-recreate hook worker'))
+        stop_at = max(i for i, line in enumerate(docker) if line.endswith('stop ui'))
+        self.assertLess(role_at, up_at)
+        self.assertLess(up_at, stop_at)
+        self.assertFalse(any('hook worker ui' in line or line.endswith('--no-deps ui') for line in docker))
+        password = (root / 'ui-db.password').read_text().strip()
+        logged = result.stdout + result.stderr + (root / 'deploy.log').read_text()
+        self.assertNotIn(password, logged)
+        self.assertNotIn('SCRAM-SHA-256', logged)
+        self.assertNotIn('LINE 1', logged)
 
     def test_bootstrap_does_not_delete_volumes(self):
         root = self.tmp / 'root-boot'
@@ -320,12 +370,34 @@ class DeployTests(unittest.TestCase):
         result = self._run(root)
         self.assertEqual(result.returncode, 0, result.stderr)
         docker = self.docker_log.read_text()
-        self.assertIn('up -d\n', docker + '\n')
+        # Everything but the ui; the ui waits for its role check (no postgres in this fake).
+        self.assertIn('up -d postgres metabase caddy hook worker\n', docker)
+        self.assertIn(' stop ui\n', docker)
+        self.assertNotIn('--no-deps ui', docker)
         self.assertNotIn(' down', ' ' + docker)
         self.assertNotIn('--volumes', docker)
         self.assertTrue((root / '.bootstrapped').is_file())
         self.assertIn('skip pre-bootstrap dump', result.stderr)
         self.assertEqual((root / 'applied-sha').read_text().strip(), SHA_A)
+
+    def test_bootstrap_starts_the_ui_after_its_role_passes(self):
+        root = self.tmp / 'root-boot-ui'
+        self._config(root)
+        self._point(SHA_A)
+        env = self._env(root)
+        env['DOCKER_PS_ID'] = 'container'
+        env['DOCKER_PS_AFTER_UP'] = '1'
+        self.docker_log.write_text('')
+        result = subprocess.run(['bash', str(INFRA / 'deploy-pull.sh')], env=env, text=True, capture_output=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docker = self.docker_log.read_text().splitlines()
+        rest_at = docker.index(next(l for l in docker if l.endswith('up -d postgres metabase caddy hook worker')))
+        role_at = max(i for i, line in enumerate(docker) if 'exec -i obs-postgres-1' in line and 'ON_ERROR_STOP=1 -q' in line)
+        ui_at = docker.index(next(l for l in docker if l.endswith('up -d --no-deps ui')))
+        self.assertLess(rest_at, role_at)
+        self.assertLess(role_at, ui_at)
+        self.assertFalse(any(line.endswith('stop ui') for line in docker))
 
     def test_failed_apply_does_not_stick(self):
         root = self.tmp / 'root-fail'
